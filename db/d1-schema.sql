@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     source_authorization_id TEXT,
     drive_file_id TEXT,
     drive_file_url TEXT,
+    drive_md5_checksum TEXT,
     youtube_video_id TEXT,
     youtube_video_url TEXT,
     encrypted_youtube_upload_session_uri TEXT,
@@ -151,6 +152,8 @@ CREATE INDEX IF NOT EXISTS idx_upload_jobs_profile ON upload_jobs(profile_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_jobs_unique_shortcode ON upload_jobs(shortcode) WHERE shortcode IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_jobs_unique_reel_id ON upload_jobs(reel_id);
 CREATE INDEX IF NOT EXISTS idx_upload_jobs_next_retry ON upload_jobs(status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_upload_jobs_drive_file_id ON upload_jobs(drive_file_id) WHERE drive_file_id IS NOT NULL AND TRIM(drive_file_id) != '';
+CREATE INDEX IF NOT EXISTS idx_upload_jobs_drive_md5 ON upload_jobs(drive_md5_checksum) WHERE drive_md5_checksum IS NOT NULL AND TRIM(drive_md5_checksum) != '';
 
 -- 5. Chronological Activity Logs
 CREATE TABLE IF NOT EXISTS activity_logs (
@@ -796,6 +799,7 @@ CREATE TABLE IF NOT EXISTS master_reels (
     drive_file_id TEXT,
     drive_file_url TEXT,
     drive_folder_id TEXT,
+    drive_md5_checksum TEXT,
     publishing_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (publishing_status IN (
         'PENDING', 'QUEUED', 'PROCESSING', 'PUBLISHED', 'FAILED', 'BLOCKED'
     )),
@@ -837,6 +841,8 @@ CREATE INDEX IF NOT EXISTS idx_master_reels_acq_status ON master_reels(acquisiti
 CREATE INDEX IF NOT EXISTS idx_master_reels_pub_status ON master_reels(publishing_status);
 CREATE INDEX IF NOT EXISTS idx_master_reels_published_at ON master_reels(original_published_at ASC);
 CREATE INDEX IF NOT EXISTS idx_master_reels_rights_status ON master_reels(rights_status);
+CREATE INDEX IF NOT EXISTS idx_master_reels_drive_file_id ON master_reels(drive_file_id) WHERE drive_file_id IS NOT NULL AND TRIM(drive_file_id) != '';
+CREATE INDEX IF NOT EXISTS idx_master_reels_drive_md5 ON master_reels(drive_md5_checksum) WHERE drive_md5_checksum IS NOT NULL AND TRIM(drive_md5_checksum) != '';
 
 CREATE TABLE IF NOT EXISTS historical_backfill_cursor (
     source_id TEXT PRIMARY KEY REFERENCES instagram_sources(id) ON DELETE CASCADE,
@@ -950,6 +956,7 @@ CREATE TABLE IF NOT EXISTS upload_registry (
     reel_id TEXT NOT NULL UNIQUE,
     content_fingerprint TEXT,
     drive_file_id TEXT,
+    drive_md5_checksum TEXT,
     youtube_video_id TEXT,
     youtube_video_url TEXT,
     acquisition_source TEXT NOT NULL,
@@ -965,6 +972,8 @@ CREATE TABLE IF NOT EXISTS upload_registry (
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_reg_shortcode ON upload_registry(shortcode);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_reg_reel_id ON upload_registry(reel_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_reg_drive_file_id ON upload_registry(drive_file_id) WHERE drive_file_id IS NOT NULL AND TRIM(drive_file_id) != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_reg_drive_md5 ON upload_registry(drive_md5_checksum) WHERE drive_md5_checksum IS NOT NULL AND TRIM(drive_md5_checksum) != '';
 CREATE INDEX IF NOT EXISTS idx_upload_reg_yt_id ON upload_registry(youtube_video_id);
 CREATE INDEX IF NOT EXISTS idx_upload_reg_channel ON upload_registry(target_youtube_channel, publishing_status);
 CREATE INDEX IF NOT EXISTS idx_upload_reg_source ON upload_registry(acquisition_source);

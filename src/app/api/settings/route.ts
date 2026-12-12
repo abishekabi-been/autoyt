@@ -79,6 +79,7 @@ export async function GET(request: NextRequest) {
         integrations,
         automation,
         readiness,
+        driveReserve: readiness.drive_reserve,
         oauth_health: oauthHealth,
         drive_quota_error: driveQuotaError,
         is_production: process.env.NODE_ENV === 'production',
@@ -129,6 +130,7 @@ export async function POST(request: NextRequest) {
         integrations: currentIntegrations,
         automation: currentAutomation,
         readiness,
+        driveReserve: readiness.drive_reserve,
       },
       { headers: NO_STORE_HEADERS }
     );

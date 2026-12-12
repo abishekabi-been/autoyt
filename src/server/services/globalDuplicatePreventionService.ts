@@ -418,6 +418,8 @@ export class GlobalDuplicatePreventionService {
     youtubeVideoId: string;
     youtubeVideoUrl: string;
     driveFileId?: string;
+    driveMd5Checksum?: string;
+    acquisitionSource?: UploadRegistryAcquisitionSource;
     channelId?: string;
     jobId?: string;
   }): Promise<UploadRegistryRecord> {
@@ -431,6 +433,8 @@ export class GlobalDuplicatePreventionService {
       youtube_video_id: params.youtubeVideoId,
       youtube_video_url: params.youtubeVideoUrl,
       drive_file_id: params.driveFileId || null,
+      drive_md5_checksum: params.driveMd5Checksum?.trim().toLowerCase() || null,
+      acquisition_source: params.acquisitionSource || 'MANUAL_URL',
       target_youtube_channel: params.channelId || null,
       job_id: params.jobId || null,
       publishing_status: 'PUBLISHED',

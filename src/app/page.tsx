@@ -12,6 +12,7 @@ import { SequentialBatchCard } from '@/components/dashboard/SequentialBatchCard'
 import { DriveQueueOverview } from '@/components/dashboard/DriveQueueOverview';
 import { UnifiedIngestionPanel } from '@/components/dashboard/UnifiedIngestionPanel';
 import { RecentActivityFeed } from '@/components/dashboard/RecentActivityFeed';
+import { DriveReserveStatusBanner } from '@/components/common/DriveReserveStatusBanner';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
   PageLoadingSkeleton,
@@ -143,6 +144,12 @@ export default function DashboardPage() {
             </button>
           </div>
         </div>
+
+        {/* Drive Reserve Failover Status */}
+        <DriveReserveStatusBanner
+          driveReserve={metrics.drive_reserve ?? metrics.readiness?.drive_reserve}
+          compact
+        />
 
         {/* Execution Readiness Guard Banner */}
         {!metrics.readiness.ready_for_live_upload &&

@@ -10,7 +10,7 @@ import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
 
 export async function GET() {
   try {
-    const [automation, schedule, profiles, driveConnected, youtubeConnected, googleConnected, integrations] =
+    const [automation, schedule, profiles, driveConnected, youtubeConnected, googleConnected, integrations, driveReserve] =
       await Promise.all([
         Repository.getAutomationSettings(),
         Repository.getPublishingScheduleSettings(),
@@ -19,6 +19,7 @@ export async function GET() {
         isYouTubeConnected(),
         isGoogleConnected(),
         Repository.getIntegrations(),
+        Repository.getDriveReserveSummary().catch(() => undefined),
       ]);
     const effectiveDailyLimit = getEffectiveDailyLimitFromSettings(schedule, automation);
 
@@ -72,6 +73,7 @@ export async function GET() {
           slots: schedule.slots,
           minIntervalHours: schedule.min_interval_hours,
         },
+        driveReserve,
       },
       {
         headers: {

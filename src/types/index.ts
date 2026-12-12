@@ -213,6 +213,7 @@ export interface UploadJob {
   original_reel_url: string;
   drive_file_id: string | null;
   drive_file_url: string | null;
+  drive_md5_checksum?: string | null;
   youtube_video_id: string | null;
   youtube_video_url: string | null;
   encrypted_youtube_upload_session_uri?: string | null;
@@ -291,7 +292,12 @@ export type ActivityEventType =
   | 'AI_METADATA_HELD'
   | 'MANUAL_PUBLISH_TRIGGERED'
   | 'MANUAL_PUBLISH_AUTHORIZATION_UPDATED'
-  | 'RIGHTS_DECISION_RECORDED';
+  | 'RIGHTS_DECISION_RECORDED'
+  | 'APIFY_QUOTA_EXHAUSTED'
+  | 'DRIVE_RESERVE_ACTIVATED'
+  | 'DRIVE_RESERVE_PUBLISHED'
+  | 'DRIVE_RESERVE_EMPTY'
+  | 'DUPLICATE_PUBLISH_PREVENTED';
 
 export interface ActivityLog {
   id: string;
@@ -341,6 +347,18 @@ export interface StorageMetrics {
   note?: string;
 }
 
+export interface DriveReserveStatus {
+  apifyExhausted: boolean;
+  fallbackActive: boolean;
+  unpublishedDriveCount: number;
+  enabledApifyAccounts: number;
+  fundedApifyAccounts: number;
+  totalMonthlyBudgetUsd: number;
+  totalMonthlyUsageUsd: number;
+  remainingMonthlyBudgetUsd: number;
+  reason?: string;
+}
+
 export interface ExecutionReadiness {
   ready_for_live_upload: boolean;
   integrations_ready?: boolean;
@@ -352,6 +370,7 @@ export interface ExecutionReadiness {
   automation_enabled: boolean;
   daily_uploads_used: number;
   daily_upload_limit: number;
+  drive_reserve?: DriveReserveStatus;
   blocking_reasons: string[];
 }
 
@@ -390,6 +409,7 @@ export interface DashboardMetrics {
   recent_activity: ActivityLog[];
   ingestion?: UnifiedIngestionOverview;
   oauth_health?: GoogleOAuthHealthSummary;
+  drive_reserve?: DriveReserveStatus;
 }
 
 export interface IntegrationStatus {
@@ -958,6 +978,7 @@ export interface MasterReel {
   drive_file_id?: string | null;
   drive_file_url?: string | null;
   drive_folder_id?: string | null;
+  drive_md5_checksum?: string | null;
   publishing_status: MasterReelPublishingStatus;
   youtube_video_id?: string | null;
   youtube_video_url?: string | null;
@@ -1099,6 +1120,7 @@ export type UploadRegistryAcquisitionSource =
   | 'HISTORICAL_BACKFILL'
   | 'MANUAL_SUBMISSION'
   | 'MANUAL_URL'
+  | 'DRIVE_RESERVE'
   | 'RETRY'
   | 'SYNC_POLLING'
   | 'LEGACY_UPLOAD_JOB';
@@ -1110,6 +1132,7 @@ export interface UploadRegistryRecord {
   reel_id: string;
   content_fingerprint?: string | null;
   drive_file_id?: string | null;
+  drive_md5_checksum?: string | null;
   youtube_video_id?: string | null;
   youtube_video_url?: string | null;
   acquisition_source: UploadRegistryAcquisitionSource;

@@ -13,6 +13,7 @@
  */
 
 import { resolveSafeFetch, sanitizeErrorMessage } from '@/lib/security';
+import { Repository } from '../db/repository';
 
 export interface ApifyUserIdentity {
   id: string;
@@ -308,6 +309,35 @@ export class ApifyService {
 
     const items = (await response.json()) as ApifyDatasetItem[];
     return Array.isArray(items) ? items : [];
+  }
+
+  /**
+   * Returns centralized Apify availability across all enabled/connected accounts.
+   */
+  static async getApifyAvailabilityState(options: { nowMs?: number } = {}) {
+    return Repository.getApifyAvailabilityState(options.nowMs);
+  }
+
+  /**
+   * Detects HTTP 402/403/429 monthly usage/quota/token exhaustion messages returned by Apify.
+   */
+  static isQuotaOrTokenExhaustionError(error: unknown): boolean {
+    const msg = error instanceof Error ? error.message : String(error || '');
+    return Repository.isApifyQuotaErrorMessage(msg);
+  }
+
+  /**
+   * Flags an Apify account as RATE_LIMITED when Apify reports quota/monthly credit exhaustion mid-run.
+   */
+  static async markAccountQuotaExhaustedIfMatched(
+    accountId: string | null | undefined,
+    error: unknown
+  ): Promise<boolean> {
+    if (!accountId || !this.isQuotaOrTokenExhaustionError(error)) {
+      return false;
+    }
+    const msg = sanitizeErrorMessage(error, 'Apify quota or monthly usage limit exceeded.');
+    return Repository.markApifyAccountQuotaExhausted(accountId, msg);
   }
 
   /**

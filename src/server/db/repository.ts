@@ -73,6 +73,7 @@ import {
   DriveQueueStatus,
   VideoAiMetadata,
   DailyPublishingQuota,
+  DriveReserveStatus,
   DriveUploadRecord,
   ApifyAccount,
   ApifyAccountPublicDto,
@@ -1620,6 +1621,7 @@ export class Repository {
       original_reel_url: r.original_reel_url,
       drive_file_id: r.drive_file_id || null,
       drive_file_url: r.drive_file_url || null,
+      drive_md5_checksum: r.drive_md5_checksum || null,
       youtube_video_id: r.youtube_video_id || null,
       youtube_video_url: r.youtube_video_url || null,
       encrypted_youtube_upload_session_uri: r.encrypted_youtube_upload_session_uri || null,
@@ -1979,6 +1981,7 @@ export class Repository {
       original_reel_url: job.original_reel_url || 'https://instagram.com/reel/mock',
       drive_file_id: job.drive_file_id || null,
       drive_file_url: job.drive_file_url || null,
+      drive_md5_checksum: job.drive_md5_checksum || null,
       youtube_video_id: job.youtube_video_id || null,
       youtube_video_url: job.youtube_video_url || null,
       encrypted_youtube_upload_session_uri: job.encrypted_youtube_upload_session_uri || null,
@@ -2262,6 +2265,17 @@ export class Repository {
           (await this.getUploadJobByReelId(newJob.reel_id));
         if (existing) {
           return existing;
+        }
+      }
+
+      if (newJob.drive_md5_checksum) {
+        try {
+          await d1
+            .prepare('UPDATE upload_jobs SET drive_md5_checksum = ? WHERE id = ?')
+            .bind(newJob.drive_md5_checksum, newJob.id)
+            .run();
+        } catch {
+          // Graceful fallback on pre-0024 schemas
         }
       }
 
@@ -2613,6 +2627,17 @@ export class Repository {
         }
         }
         }
+        }
+      }
+
+      if (updates.drive_md5_checksum !== undefined) {
+        try {
+          await d1
+            .prepare('UPDATE upload_jobs SET drive_md5_checksum = ? WHERE id = ?')
+            .bind(updated.drive_md5_checksum ?? null, id)
+            .run();
+        } catch {
+          // Graceful fallback on pre-0024 schemas
         }
       }
 
@@ -3771,6 +3796,7 @@ export class Repository {
       youtubeCreds,
       legacyCreds,
       dailyUploadsUsed,
+      driveReserve,
     ] = await Promise.all([
       this.getMonitoredProfiles(),
       this.getActiveMonitoredProfile(),
@@ -3780,6 +3806,7 @@ export class Repository {
       this.getGoogleServiceCredentials('youtube'),
       this.getGoogleCredentials(),
       this.getTodayCompletedUploadsCount(),
+      this.getDriveReserveSummary().catch(() => undefined),
     ]);
 
     const hasSeparateCreds = Boolean(driveCreds || youtubeCreds);
@@ -3858,6 +3885,15 @@ export class Repository {
       blockingReasons.push('YouTube channel OAuth integration is not connected in Settings.');
     }
 
+    if (
+      driveReserve?.apifyExhausted &&
+      driveReserve.unpublishedDriveCount <= 0
+    ) {
+      blockingReasons.push(
+        'Apify Exhausted • Drive Reserve Empty (0 unpublished videos remaining).'
+      );
+    }
+
     const integrationsReady = blockingReasons.length === 0;
     const dailyQuotaReached = effectiveDailyLimit >= 1 && dailyUploadsUsed >= effectiveDailyLimit;
 
@@ -3878,6 +3914,7 @@ export class Repository {
       automation_enabled: automation.is_enabled,
       daily_uploads_used: dailyUploadsUsed,
       daily_upload_limit: effectiveDailyLimit,
+      drive_reserve: driveReserve,
       blocking_reasons: blockingReasons,
     };
   }
@@ -4049,6 +4086,7 @@ export class Repository {
       data_source: d1 ? 'cloudflare_d1' : 'local_memory',
       is_production: process.env.NODE_ENV === 'production',
       readiness,
+      drive_reserve: readiness.drive_reserve,
       storage: {
         connected: driveConnected,
         available: false,
@@ -5953,6 +5991,7 @@ export class Repository {
         reel_id: row.reel_id,
         instagram_media_id: row.instagram_media_id,
         drive_file_id: row.drive_file_id,
+        drive_md5_checksum: row.drive_md5_checksum ?? null,
         youtube_video_id: row.youtube_video_id,
         youtube_video_url: row.youtube_video_url,
         target_youtube_channel: row.target_youtube_channel,
@@ -5982,6 +6021,7 @@ export class Repository {
         reel_id: row.reel_id,
         instagram_media_id: row.instagram_media_id,
         drive_file_id: row.drive_file_id,
+        drive_md5_checksum: row.drive_md5_checksum ?? null,
         youtube_video_id: row.youtube_video_id,
         youtube_video_url: row.youtube_video_url,
         target_youtube_channel: row.target_youtube_channel,
@@ -5995,6 +6035,70 @@ export class Repository {
     }
     for (const record of store.uploadRegistry.values()) {
       if (record.reel_id === clean) return { ...record };
+    }
+    return null;
+  }
+
+  static async listUploadRegistryRecords(): Promise<UploadRegistryRecord[]> {
+    const d1 = getD1Database();
+    if (d1) {
+      const res = await d1.prepare('SELECT * FROM upload_registry ORDER BY created_at ASC').all<any>();
+      return (res.results || []).map((row) => ({
+        id: row.id,
+        shortcode: row.shortcode,
+        reel_id: row.reel_id,
+        instagram_media_id: row.instagram_media_id,
+        drive_file_id: row.drive_file_id,
+        drive_md5_checksum: row.drive_md5_checksum ?? null,
+        youtube_video_id: row.youtube_video_id,
+        youtube_video_url: row.youtube_video_url,
+        target_youtube_channel: row.target_youtube_channel,
+        acquisition_source: row.acquisition_source,
+        publishing_status: row.publishing_status,
+        job_id: row.job_id,
+        upload_timestamp: row.upload_timestamp,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      }));
+    }
+    return Array.from(store.uploadRegistry.values()).map((r) => ({ ...r }));
+  }
+
+  static async findUploadRegistryConflict(params: {
+    shortcode?: string | null;
+    reelId?: string | null;
+    driveFileId?: string | null;
+    driveMd5Checksum?: string | null;
+  }): Promise<{
+    record: UploadRegistryRecord;
+    matchedKey: 'reel_id' | 'drive_file_id' | 'drive_md5_checksum';
+  } | null> {
+    const cleanShortcode = params.shortcode?.trim() || '';
+    const cleanReelId = params.reelId?.trim() || (cleanShortcode ? `reel_${cleanShortcode}` : '');
+    const cleanDriveFileId = params.driveFileId?.trim() || '';
+    const cleanMd5 = params.driveMd5Checksum?.trim().toLowerCase() || '';
+
+    const all = await this.listUploadRegistryRecords();
+    for (const r of all) {
+      const activeOrDone =
+        r.publishing_status === 'PUBLISHED' ||
+        r.publishing_status === 'PROCESSING' ||
+        r.publishing_status === 'RECONCILIATION_REQUIRED' ||
+        Boolean(r.youtube_video_id);
+      if (!activeOrDone) continue;
+
+      if (
+        (cleanShortcode && r.shortcode === cleanShortcode) ||
+        (cleanReelId && r.reel_id === cleanReelId)
+      ) {
+        return { record: r, matchedKey: 'reel_id' };
+      }
+      if (cleanDriveFileId && r.drive_file_id && r.drive_file_id.trim() === cleanDriveFileId) {
+        return { record: r, matchedKey: 'drive_file_id' };
+      }
+      if (cleanMd5 && r.drive_md5_checksum && r.drive_md5_checksum.trim().toLowerCase() === cleanMd5) {
+        return { record: r, matchedKey: 'drive_md5_checksum' };
+      }
     }
     return null;
   }
@@ -6029,6 +6133,9 @@ export class Repository {
       drive_file_id: preserveExistingIdentifiers
         ? (existing?.drive_file_id ?? record.drive_file_id ?? null)
         : (record.drive_file_id ?? existing?.drive_file_id ?? null),
+      drive_md5_checksum: preserveExistingIdentifiers
+        ? (existing?.drive_md5_checksum ?? record.drive_md5_checksum ?? null)
+        : (record.drive_md5_checksum ?? existing?.drive_md5_checksum ?? null),
       youtube_video_id: preserveExistingIdentifiers
         ? (existing?.youtube_video_id ?? record.youtube_video_id ?? null)
         : (record.youtube_video_id ?? existing?.youtube_video_id ?? null),
@@ -6096,6 +6203,19 @@ export class Repository {
           updated.updated_at
         )
         .run();
+
+      if (updated.drive_md5_checksum) {
+        try {
+          await d1
+            .prepare(
+              'UPDATE upload_registry SET drive_md5_checksum = COALESCE(drive_md5_checksum, ?) WHERE shortcode = ?'
+            )
+            .bind(updated.drive_md5_checksum.trim().toLowerCase(), updated.shortcode)
+            .run();
+        } catch {
+          // Graceful fallback on pre-0024 schemas
+        }
+      }
     }
 
     store.uploadRegistry.set(updated.shortcode, { ...updated });
@@ -6104,20 +6224,23 @@ export class Repository {
 
   /**
    * Atomically attempts to claim an upload_registry entry for PROCESSING.
-   * Prevents concurrent claim races: inserts with ON CONFLICT DO NOTHING, and only
-   * reclaims an existing row if its publishing_status is strictly 'FAILED'.
-   * Never reclaims PUBLISHED, PROCESSING, or RECONCILIATION_REQUIRED rows.
+   * Enforces multi-key uniqueness across shortcode, reel_id, drive_file_id, and drive_md5_checksum:
+   * - Never reclaims PUBLISHED, PROCESSING, or RECONCILIATION_REQUIRED rows.
+   * - Checks existing drive_file_id and drive_md5_checksum conflicts before insert AND catches
+   *   SQLite partial unique index collisions cleanly across concurrent Worker isolates.
    */
   static async tryClaimUploadRegistry(
     record: Partial<UploadRegistryRecord> & { shortcode: string; reel_id: string }
   ): Promise<{ claimed: boolean; record: UploadRegistryRecord }> {
     const nowIso = new Date().toISOString();
+    const cleanMd5 = record.drive_md5_checksum?.trim().toLowerCase() || null;
     const candidate: UploadRegistryRecord = {
       id: record.id || `reg_${crypto.randomUUID()}`,
       shortcode: record.shortcode,
       reel_id: record.reel_id,
       instagram_media_id: record.instagram_media_id ?? null,
-      drive_file_id: record.drive_file_id ?? null,
+      drive_file_id: record.drive_file_id?.trim() || null,
+      drive_md5_checksum: cleanMd5,
       youtube_video_id: null,
       youtube_video_url: null,
       target_youtube_channel: record.target_youtube_channel ?? null,
@@ -6129,12 +6252,23 @@ export class Repository {
       updated_at: nowIso,
     };
 
+    const conflict = await this.findUploadRegistryConflict({
+      shortcode: candidate.shortcode,
+      reelId: candidate.reel_id,
+      driveFileId: candidate.drive_file_id,
+      driveMd5Checksum: candidate.drive_md5_checksum,
+    });
+    if (conflict) {
+      return { claimed: false, record: conflict.record };
+    }
+
     const mapRow = (row: any): UploadRegistryRecord => ({
       id: row.id,
       shortcode: row.shortcode,
       reel_id: row.reel_id,
       instagram_media_id: row.instagram_media_id,
       drive_file_id: row.drive_file_id,
+      drive_md5_checksum: row.drive_md5_checksum ?? null,
       youtube_video_id: row.youtube_video_id,
       youtube_video_url: row.youtube_video_url,
       target_youtube_channel: row.target_youtube_channel,
@@ -6148,30 +6282,70 @@ export class Repository {
 
     const d1 = getD1Database();
     if (d1) {
-      const inserted = await d1
-        .prepare(`
-          INSERT INTO upload_registry (
-            id, shortcode, reel_id, instagram_media_id, drive_file_id,
-            youtube_video_id, youtube_video_url, target_youtube_channel,
-            acquisition_source, publishing_status, job_id, upload_timestamp,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'PROCESSING', ?, NULL, ?, ?)
-          ON CONFLICT(shortcode) DO NOTHING
-          RETURNING *
-        `)
-        .bind(
-          candidate.id,
-          candidate.shortcode,
-          candidate.reel_id,
-          candidate.instagram_media_id,
-          candidate.drive_file_id,
-          candidate.target_youtube_channel,
-          candidate.acquisition_source,
-          candidate.job_id,
-          nowIso,
-          nowIso
-        )
-        .first<any>();
+      let inserted: any = null;
+      try {
+        inserted = await d1
+          .prepare(`
+            INSERT INTO upload_registry (
+              id, shortcode, reel_id, instagram_media_id, drive_file_id, drive_md5_checksum,
+              youtube_video_id, youtube_video_url, target_youtube_channel,
+              acquisition_source, publishing_status, job_id, upload_timestamp,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'PROCESSING', ?, NULL, ?, ?)
+            ON CONFLICT(shortcode) DO NOTHING
+            RETURNING *
+          `)
+          .bind(
+            candidate.id,
+            candidate.shortcode,
+            candidate.reel_id,
+            candidate.instagram_media_id,
+            candidate.drive_file_id,
+            candidate.drive_md5_checksum,
+            candidate.target_youtube_channel,
+            candidate.acquisition_source,
+            candidate.job_id,
+            nowIso,
+            nowIso
+          )
+          .first<any>();
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (/no such column:\s*drive_md5_checksum/i.test(msg)) {
+          inserted = await d1
+            .prepare(`
+              INSERT INTO upload_registry (
+                id, shortcode, reel_id, instagram_media_id, drive_file_id,
+                youtube_video_id, youtube_video_url, target_youtube_channel,
+                acquisition_source, publishing_status, job_id, upload_timestamp,
+                created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'PROCESSING', ?, NULL, ?, ?)
+              ON CONFLICT(shortcode) DO NOTHING
+              RETURNING *
+            `)
+            .bind(
+              candidate.id,
+              candidate.shortcode,
+              candidate.reel_id,
+              candidate.instagram_media_id,
+              candidate.drive_file_id,
+              candidate.target_youtube_channel,
+              candidate.acquisition_source,
+              candidate.job_id,
+              nowIso,
+              nowIso
+            )
+            .first<any>();
+        } else {
+          const lostConflict = await this.findUploadRegistryConflict({
+            shortcode: candidate.shortcode,
+            reelId: candidate.reel_id,
+            driveFileId: candidate.drive_file_id,
+            driveMd5Checksum: candidate.drive_md5_checksum,
+          });
+          return { claimed: false, record: lostConflict?.record || candidate };
+        }
+      }
 
       if (inserted) {
         const mapped = mapRow(inserted);
@@ -6180,29 +6354,69 @@ export class Repository {
       }
 
       // Only atomic reclaim from explicit FAILED state (never PUBLISHED, PROCESSING, or RECONCILIATION_REQUIRED)
-      const reclaimed = await d1
-        .prepare(`
-          UPDATE upload_registry
-          SET publishing_status = 'PROCESSING',
-              instagram_media_id = COALESCE(?, instagram_media_id),
-              drive_file_id = COALESCE(?, drive_file_id),
-              acquisition_source = ?,
-              job_id = COALESCE(?, job_id),
-              target_youtube_channel = COALESCE(?, target_youtube_channel),
-              updated_at = ?
-          WHERE shortcode = ? AND publishing_status = 'FAILED'
-          RETURNING *
-        `)
-        .bind(
-          candidate.instagram_media_id,
-          candidate.drive_file_id,
-          candidate.acquisition_source,
-          candidate.job_id,
-          candidate.target_youtube_channel,
-          nowIso,
-          candidate.shortcode
-        )
-        .first<any>();
+      let reclaimed: any = null;
+      try {
+        reclaimed = await d1
+          .prepare(`
+            UPDATE upload_registry
+            SET publishing_status = 'PROCESSING',
+                instagram_media_id = COALESCE(?, instagram_media_id),
+                drive_file_id = COALESCE(?, drive_file_id),
+                drive_md5_checksum = COALESCE(?, drive_md5_checksum),
+                acquisition_source = ?,
+                job_id = COALESCE(?, job_id),
+                target_youtube_channel = COALESCE(?, target_youtube_channel),
+                updated_at = ?
+            WHERE shortcode = ? AND publishing_status = 'FAILED'
+            RETURNING *
+          `)
+          .bind(
+            candidate.instagram_media_id,
+            candidate.drive_file_id,
+            candidate.drive_md5_checksum,
+            candidate.acquisition_source,
+            candidate.job_id,
+            candidate.target_youtube_channel,
+            nowIso,
+            candidate.shortcode
+          )
+          .first<any>();
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (/no such column:\s*drive_md5_checksum/i.test(msg)) {
+          reclaimed = await d1
+            .prepare(`
+              UPDATE upload_registry
+              SET publishing_status = 'PROCESSING',
+                  instagram_media_id = COALESCE(?, instagram_media_id),
+                  drive_file_id = COALESCE(?, drive_file_id),
+                  acquisition_source = ?,
+                  job_id = COALESCE(?, job_id),
+                  target_youtube_channel = COALESCE(?, target_youtube_channel),
+                  updated_at = ?
+              WHERE shortcode = ? AND publishing_status = 'FAILED'
+              RETURNING *
+            `)
+            .bind(
+              candidate.instagram_media_id,
+              candidate.drive_file_id,
+              candidate.acquisition_source,
+              candidate.job_id,
+              candidate.target_youtube_channel,
+              nowIso,
+              candidate.shortcode
+            )
+            .first<any>();
+        } else {
+          const lostConflict = await this.findUploadRegistryConflict({
+            shortcode: candidate.shortcode,
+            reelId: candidate.reel_id,
+            driveFileId: candidate.drive_file_id,
+            driveMd5Checksum: candidate.drive_md5_checksum,
+          });
+          return { claimed: false, record: lostConflict?.record || candidate };
+        }
+      }
 
       if (reclaimed) {
         const mapped = mapRow(reclaimed);
@@ -6227,6 +6441,7 @@ export class Repository {
         publishing_status: 'PROCESSING',
         instagram_media_id: candidate.instagram_media_id ?? existing.instagram_media_id,
         drive_file_id: candidate.drive_file_id ?? existing.drive_file_id,
+        drive_md5_checksum: candidate.drive_md5_checksum ?? existing.drive_md5_checksum,
         acquisition_source: candidate.acquisition_source,
         job_id: candidate.job_id ?? existing.job_id,
         target_youtube_channel: candidate.target_youtube_channel ?? existing.target_youtube_channel,
@@ -7925,6 +8140,487 @@ export class Repository {
     return this.updateApifyAccount(id, { is_default: true });
   }
 
+  static isApifyQuotaErrorMessage(message?: string | null): boolean {
+    if (!message || typeof message !== 'string') return false;
+    return /apify_budget_exhausted|monthly usage hard limit|hard limit exceeded|quota exceeded|insufficient credits|http\s*402|\b402\b|http\s*429|rate.?limit|token.*exhausted|usage limit/i.test(
+      message
+    );
+  }
+
+  /**
+   * Evaluates all enabled/connected Apify accounts and returns whether Apify is completely
+   * exhausted across every active account, automatically recovering on monthly rollover or
+   * whenever a funded account is present.
+   */
+  static async getApifyAvailabilityState(nowMs: number = Date.now()): Promise<{
+    exhausted: boolean;
+    enabledAccounts: number;
+    fundedAccounts: number;
+    totalMonthlyBudgetUsd: number;
+    totalMonthlyUsageUsd: number;
+    remainingMonthlyBudgetUsd: number;
+    fundedAccountIds: string[];
+    reason: string;
+  }> {
+    let accounts: ApifyAccount[] = [];
+    try {
+      accounts = await this.listApifyAccounts();
+    } catch {
+      accounts = [];
+    }
+
+    if (accounts.length === 0) {
+      return {
+        exhausted: false,
+        enabledAccounts: 0,
+        fundedAccounts: 0,
+        totalMonthlyBudgetUsd: 5.0,
+        totalMonthlyUsageUsd: 0,
+        remainingMonthlyBudgetUsd: 5.0,
+        fundedAccountIds: [],
+        reason: 'No D1 Apify accounts configured.',
+      };
+    }
+
+    const now = new Date(nowMs);
+    const monthStartIso = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-01T00:00:00.000Z`;
+    const ledgerByAccount = new Map<string, number>();
+
+    const d1 = getD1Database();
+    if (d1) {
+      try {
+        const res = await d1
+          .prepare(
+            `SELECT apify_account_id, COALESCE(SUM(charge_usd), 0) AS totalUsd
+             FROM apify_usage_records
+             WHERE recorded_at >= ?
+             GROUP BY apify_account_id`
+          )
+          .bind(monthStartIso)
+          .all<any>();
+        for (const row of res.results || []) {
+          if (row?.apify_account_id) {
+            ledgerByAccount.set(String(row.apify_account_id), Number(row.totalUsd || 0));
+          }
+        }
+      } catch {
+        // Optional table fallback
+      }
+    } else {
+      for (const r of store.apifyUsageRecords) {
+        if (r.recorded_at >= monthStartIso && r.apify_account_id) {
+          ledgerByAccount.set(
+            r.apify_account_id,
+            (ledgerByAccount.get(r.apify_account_id) || 0) + Number(r.charge_usd || 0)
+          );
+        }
+      }
+    }
+
+    const enabled = accounts.filter(
+      (a) =>
+        a.is_active &&
+        a.connection_status !== 'DISCONNECTED' &&
+        a.connection_status !== 'INVALID'
+    );
+
+    const fundedIds: string[] = [];
+    let totalBudget = 0;
+    let totalUsage = 0;
+
+    for (const acc of enabled) {
+      const accBudget = Math.min(Math.max(0, Number(acc.monthly_budget_usd || 0)), 5.0);
+      totalBudget += accBudget;
+
+      const ledgerUsd = ledgerByAccount.get(acc.id) || 0;
+      const rolledOverMonth = Boolean(acc.updated_at && acc.updated_at < monthStartIso);
+      const effectiveUsage = rolledOverMonth
+        ? ledgerUsd
+        : Math.max(Number(acc.current_month_usage_usd || 0), ledgerUsd);
+      totalUsage += effectiveUsage;
+
+      const isQuotaFlagged =
+        acc.connection_status === 'RATE_LIMITED' ||
+        (acc.connection_status !== 'CONNECTED' &&
+          this.isApifyQuotaErrorMessage(acc.last_error));
+
+      if (
+        acc.connection_status === 'CONNECTED' &&
+        !isQuotaFlagged &&
+        accBudget > 0 &&
+        effectiveUsage < accBudget - 1e-6
+      ) {
+        fundedIds.push(acc.id);
+      }
+    }
+
+    const remaining = Math.max(0, Number((totalBudget - totalUsage).toFixed(4)));
+    const exhausted = fundedIds.length === 0;
+
+    let reason = `Apify ready (${fundedIds.length}/${enabled.length} enabled account(s) funded, $${remaining.toFixed(2)} remaining).`;
+    if (exhausted) {
+      reason =
+        enabled.length === 0
+          ? 'No active connected Apify accounts available (all exhausted, rate-limited, or disconnected).'
+          : `All enabled Apify accounts (${enabled.length}/${enabled.length}) exhausted monthly credits/quota ($${totalUsage.toFixed(2)} / $${totalBudget.toFixed(2)}).`;
+    }
+
+    return {
+      exhausted,
+      enabledAccounts: enabled.length,
+      fundedAccounts: fundedIds.length,
+      totalMonthlyBudgetUsd: Number(totalBudget.toFixed(4)),
+      totalMonthlyUsageUsd: Number(totalUsage.toFixed(4)),
+      remainingMonthlyBudgetUsd: remaining,
+      fundedAccountIds: fundedIds,
+      reason,
+    };
+  }
+
+  static async markApifyAccountQuotaExhausted(
+    accountId: string,
+    reason: string
+  ): Promise<boolean> {
+    if (!accountId) return false;
+    return this.updateApifyAccount(accountId, {
+      connection_status: 'RATE_LIMITED',
+      last_error: reason.slice(0, 300),
+    });
+  }
+
+  /**
+   * Resolves deduplicated unpublished Drive-backed candidates from D1 (`upload_jobs`,
+   * `master_reels`, `drive_video_queue`) ordered oldest-first for Drive Reserve Mode.
+   */
+  static async getEligibleD1ReserveCandidates(nowMs: number = Date.now()): Promise<
+    Array<{
+      sourceTable: 'upload_jobs' | 'master_reels' | 'drive_video_queue';
+      jobId?: string;
+      shortcode: string;
+      reelId: string;
+      driveFileId: string;
+      driveFileUrl: string | null;
+      driveMd5Checksum: string | null;
+      caption: string;
+      accountUsername: string;
+      originalReelUrl: string;
+      thumbnailUrl: string | null;
+      createdAt: string;
+      rightsConfirmed: boolean;
+      sourceAuthorizationId: string | null;
+      needsAiRegeneration: boolean;
+    }>
+  > {
+    let jobs: UploadJob[] = [];
+    let masterReels: MasterReel[] = [];
+    let registry: UploadRegistryRecord[] = [];
+    let sourceAuths: SourceAuthorization[] = [];
+    let driveQueue: DriveQueueItem[] = [];
+
+    try {
+      jobs = await this.getUploadJobs();
+    } catch {
+      jobs = [];
+    }
+    try {
+      masterReels = await this.listMasterReels({ limit: 5000, orderBy: 'published_at_asc' });
+    } catch {
+      masterReels = [];
+    }
+    try {
+      registry = await this.listUploadRegistryRecords();
+    } catch {
+      registry = [];
+    }
+    try {
+      sourceAuths = await this.listSourceAuthorizations();
+    } catch {
+      sourceAuths = [];
+    }
+    try {
+      driveQueue = await this.getDriveQueueItems();
+    } catch {
+      driveQueue = [];
+    }
+
+    const activeAuthorizedHandles = new Set<string>();
+    const authIdByHandle = new Map<string, string>();
+    for (const auth of sourceAuths) {
+      if (auth.status !== 'ACTIVE') continue;
+      if (auth.expires_at && Date.parse(auth.expires_at) <= nowMs) continue;
+      const h = normalizeSourceHandle(auth.source_handle);
+      if (h) {
+        activeAuthorizedHandles.add(h);
+        if (!authIdByHandle.has(h)) authIdByHandle.set(h, auth.id);
+      }
+    }
+
+    const blockedShortcodes = new Set<string>();
+    const blockedReelIds = new Set<string>();
+    const blockedDriveFileIds = new Set<string>();
+    const blockedMd5s = new Set<string>();
+
+    const recordBlocked = (params: {
+      shortcode?: string | null;
+      reelId?: string | null;
+      driveFileId?: string | null;
+      md5?: string | null;
+    }) => {
+      const sc = params.shortcode?.trim().toLowerCase();
+      const rid = params.reelId?.trim().toLowerCase();
+      const dfid = params.driveFileId?.trim();
+      const md5 = params.md5?.trim().toLowerCase();
+      if (sc && !sc.startsWith('drv_')) blockedShortcodes.add(sc);
+      if (rid && !rid.startsWith('reel_drv_')) blockedReelIds.add(rid);
+      if (dfid) blockedDriveFileIds.add(dfid);
+      if (md5) blockedMd5s.add(md5);
+    };
+
+    for (const r of registry) {
+      if (
+        r.publishing_status === 'PUBLISHED' ||
+        r.publishing_status === 'PROCESSING' ||
+        r.publishing_status === 'RECONCILIATION_REQUIRED' ||
+        Boolean(r.youtube_video_id)
+      ) {
+        recordBlocked({
+          shortcode: r.shortcode,
+          reelId: r.reel_id,
+          driveFileId: r.drive_file_id,
+          md5: r.drive_md5_checksum,
+        });
+      }
+    }
+
+    for (const j of jobs) {
+      const sc = j.shortcode || j.reel_id.replace(/^reel_/, '');
+      const hasActiveOther =
+        j.status === 'COMPLETED' ||
+        Boolean(j.youtube_video_id) ||
+        (Boolean(j.processing_lease_expires_at) && Number(j.processing_lease_expires_at) > nowMs) ||
+        j.status === 'UPLOADING' ||
+        j.status === 'YOUTUBE_PROCESSING' ||
+        j.status === 'VERIFYING_YOUTUBE_PUBLICATION' ||
+        j.status === 'AMBIGUOUS_UPLOAD';
+      if (hasActiveOther) {
+        recordBlocked({
+          shortcode: sc,
+          reelId: j.reel_id,
+          driveFileId: j.drive_file_id,
+          md5: j.drive_md5_checksum,
+        });
+      }
+    }
+
+    for (const m of masterReels) {
+      if (m.publishing_status === 'PUBLISHED' || Boolean(m.youtube_video_id)) {
+        recordBlocked({
+          shortcode: m.shortcode,
+          reelId: `reel_${m.shortcode}`,
+          driveFileId: m.drive_file_id,
+          md5: m.drive_md5_checksum,
+        });
+      }
+    }
+
+    const isAlreadyBlocked = (params: {
+      shortcode?: string | null;
+      reelId?: string | null;
+      driveFileId?: string | null;
+      md5?: string | null;
+    }): boolean => {
+      const sc = params.shortcode?.trim().toLowerCase();
+      const rid = params.reelId?.trim().toLowerCase();
+      const dfid = params.driveFileId?.trim();
+      const md5 = params.md5?.trim().toLowerCase();
+      if (sc && blockedShortcodes.has(sc)) return true;
+      if (rid && blockedReelIds.has(rid)) return true;
+      if (dfid && blockedDriveFileIds.has(dfid)) return true;
+      if (md5 && blockedMd5s.has(md5)) return true;
+      return false;
+    };
+
+    const candidates: Array<{
+      sourceTable: 'upload_jobs' | 'master_reels' | 'drive_video_queue';
+      jobId?: string;
+      shortcode: string;
+      reelId: string;
+      driveFileId: string;
+      driveFileUrl: string | null;
+      driveMd5Checksum: string | null;
+      caption: string;
+      accountUsername: string;
+      originalReelUrl: string;
+      thumbnailUrl: string | null;
+      createdAt: string;
+      rightsConfirmed: boolean;
+      sourceAuthorizationId: string | null;
+      needsAiRegeneration: boolean;
+    }> = [];
+
+    const seenDriveFiles = new Set<string>();
+    const seenShortcodes = new Set<string>();
+
+    const nonRecoverableJobErrorCodes = new Set([
+      'AUTHORIZATION_MISSING',
+      'PERMANENT_RIGHTS_REJECTED',
+      'PERMANENT_MEDIA_NOT_FOUND',
+      'PERMANENT_ACCESS_RESTRICTED',
+      'DRIVE_FILE_UNAVAILABLE',
+    ]);
+
+    // Priority 1A: Eligible Drive-backed upload_jobs (oldest first)
+    const sortedJobs = [...jobs].sort(
+      (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+    );
+    for (const j of sortedJobs) {
+      const driveId = j.drive_file_id?.trim();
+      if (!driveId || j.youtube_video_id || j.status === 'COMPLETED') continue;
+      if (j.rights_status === 'RIGHTS_REJECTED') continue;
+      if (j.last_error_code && nonRecoverableJobErrorCodes.has(j.last_error_code)) continue;
+      if (
+        j.last_error_code === 'PERMANENT_AI_ORIGINALITY_FAILED' &&
+        !/illegal invocation|gemini|ai_metadata_hold/i.test(j.permanent_failure_reason || '')
+      ) {
+        continue;
+      }
+
+      const normHandle = normalizeSourceHandle(j.account_username);
+      const hasSourceAuth = Boolean(normHandle && activeAuthorizedHandles.has(normHandle));
+      const rightsOk = Boolean(j.rights_confirmed) || hasSourceAuth;
+      if (!rightsOk) continue;
+
+      const sc = j.shortcode || j.reel_id.replace(/^reel_/, '');
+      if (isAlreadyBlocked({ shortcode: sc, reelId: j.reel_id, driveFileId: driveId, md5: j.drive_md5_checksum })) {
+        continue;
+      }
+      if (seenDriveFiles.has(driveId) || (sc && seenShortcodes.has(sc.toLowerCase()))) continue;
+
+      seenDriveFiles.add(driveId);
+      if (sc) seenShortcodes.add(sc.toLowerCase());
+      candidates.push({
+        sourceTable: 'upload_jobs',
+        jobId: j.id,
+        shortcode: sc,
+        reelId: j.reel_id,
+        driveFileId: driveId,
+        driveFileUrl: j.drive_file_url || `https://drive.google.com/file/d/${driveId}/view`,
+        driveMd5Checksum: j.drive_md5_checksum || null,
+        caption: j.original_caption || j.caption || `Reel #${sc}`,
+        accountUsername: j.account_username || 'creator',
+        originalReelUrl: j.original_reel_url || `https://www.instagram.com/reel/${sc}/`,
+        thumbnailUrl: j.thumbnail_url || null,
+        createdAt: j.created_at,
+        rightsConfirmed: Boolean(j.rights_confirmed),
+        sourceAuthorizationId: j.source_authorization_id || (normHandle ? authIdByHandle.get(normHandle) || null : null),
+        needsAiRegeneration: j.status === 'PERMANENTLY_FAILED' || j.ai_generation_status === 'FAILED',
+      });
+    }
+
+    // Priority 1B: Drive-archived master_reels not yet bridged/published
+    for (const m of masterReels) {
+      const driveId = m.drive_file_id?.trim();
+      if (!driveId || m.youtube_video_id || m.publishing_status === 'PUBLISHED') continue;
+      if (m.acquisition_status === 'FAILED' || m.acquisition_status === 'SKIPPED') continue;
+      if (m.rights_status === 'RIGHTS_REJECTED') continue;
+      if (m.last_error && /drive_file_unavailable|trashed/i.test(m.last_error)) continue;
+
+      const normHandle = normalizeSourceHandle(m.source_username);
+      const hasSourceAuth = Boolean(normHandle && activeAuthorizedHandles.has(normHandle));
+      const rightsOk = Boolean(m.rights_confirmed) || hasSourceAuth;
+      if (!rightsOk) continue;
+
+      const sc = m.shortcode;
+      const reelId = `reel_${sc}`;
+      if (isAlreadyBlocked({ shortcode: sc, reelId, driveFileId: driveId, md5: m.drive_md5_checksum })) {
+        continue;
+      }
+      if (seenDriveFiles.has(driveId) || seenShortcodes.has(sc.toLowerCase())) continue;
+
+      seenDriveFiles.add(driveId);
+      seenShortcodes.add(sc.toLowerCase());
+      candidates.push({
+        sourceTable: 'master_reels',
+        shortcode: sc,
+        reelId,
+        driveFileId: driveId,
+        driveFileUrl: m.drive_file_url || `https://drive.google.com/file/d/${driveId}/view`,
+        driveMd5Checksum: m.drive_md5_checksum || null,
+        caption: m.caption || `Reel #${sc}`,
+        accountUsername: m.source_username || 'creator',
+        originalReelUrl: m.canonical_url || `https://www.instagram.com/reel/${sc}/`,
+        thumbnailUrl: m.thumbnail_url || null,
+        createdAt: m.original_published_at || m.created_at,
+        rightsConfirmed: Boolean(m.rights_confirmed),
+        sourceAuthorizationId: normHandle ? authIdByHandle.get(normHandle) || null : null,
+        needsAiRegeneration: false,
+      });
+    }
+
+    // Priority 1C: Pending drive_video_queue items
+    for (const q of driveQueue) {
+      if (q.queue_status !== 'PENDING' && q.queue_status !== 'FAILED') continue;
+      const driveId = q.drive_file_id?.trim();
+      if (!driveId) continue;
+      if (q.error_details && /drive_file_unavailable|trashed/i.test(q.error_details)) continue;
+
+      const nameMatch = q.drive_filename.match(/^reel_([A-Za-z0-9_-]{5,})_/i);
+      const sc = nameMatch?.[1] || `drv_${driveId.replace(/[^A-Za-z0-9]/g, '').slice(0, 12)}`;
+      const reelId = `reel_${sc}`;
+      if (isAlreadyBlocked({ shortcode: sc, reelId, driveFileId: driveId, md5: q.md5_checksum })) {
+        continue;
+      }
+      if (seenDriveFiles.has(driveId) || seenShortcodes.has(sc.toLowerCase())) continue;
+
+      seenDriveFiles.add(driveId);
+      seenShortcodes.add(sc.toLowerCase());
+      candidates.push({
+        sourceTable: 'drive_video_queue',
+        shortcode: sc,
+        reelId,
+        driveFileId: driveId,
+        driveFileUrl: `https://drive.google.com/file/d/${driveId}/view`,
+        driveMd5Checksum: q.md5_checksum || null,
+        caption: q.drive_filename.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' '),
+        accountUsername: 'drive_reserve',
+        originalReelUrl: `https://drive.google.com/file/d/${driveId}/view`,
+        thumbnailUrl: null,
+        createdAt: q.drive_created_time || q.created_at,
+        rightsConfirmed: true,
+        sourceAuthorizationId: null,
+        needsAiRegeneration: false,
+      });
+    }
+
+    return candidates;
+  }
+
+  static async getDriveReserveSummary(nowMs: number = Date.now()): Promise<DriveReserveStatus> {
+    const [apifyState, candidates] = await Promise.all([
+      this.getApifyAvailabilityState(nowMs),
+      this.getEligibleD1ReserveCandidates(nowMs),
+    ]);
+    const unpublishedDriveCount = candidates.length;
+    const apifyExhausted = apifyState.exhausted;
+    const fallbackActive = apifyExhausted && unpublishedDriveCount > 0;
+
+    return {
+      apifyExhausted,
+      fallbackActive,
+      unpublishedDriveCount,
+      enabledApifyAccounts: apifyState.enabledAccounts,
+      fundedApifyAccounts: apifyState.fundedAccounts,
+      totalMonthlyBudgetUsd: apifyState.totalMonthlyBudgetUsd,
+      totalMonthlyUsageUsd: apifyState.totalMonthlyUsageUsd,
+      remainingMonthlyBudgetUsd: apifyState.remainingMonthlyBudgetUsd,
+      reason: apifyExhausted
+        ? unpublishedDriveCount > 0
+          ? `Apify Credits Exhausted — Drive Reserve Mode Active (${unpublishedDriveCount} unpublished videos ready).`
+          : 'Apify Exhausted • Drive Reserve Empty (0 unpublished videos remaining).'
+        : `Drive Reserve Standby: ${unpublishedDriveCount} unpublished video(s) ready.`,
+    };
+  }
+
   // --- Instagram Sources ---
 
   private static mapRowToInstagramSource(res: any): InstagramSource {
@@ -8237,6 +8933,7 @@ export class Repository {
       drive_file_id: r.drive_file_id,
       drive_file_url: r.drive_file_url,
       drive_folder_id: r.drive_folder_id,
+      drive_md5_checksum: r.drive_md5_checksum ?? null,
       publishing_status: r.publishing_status,
       youtube_video_id: r.youtube_video_id,
       youtube_video_url: r.youtube_video_url,
@@ -8523,7 +9220,25 @@ export class Repository {
       values.push(shortcode);
 
       const query = `UPDATE master_reels SET ${clauses.join(', ')} WHERE shortcode = ?`;
-      await d1.prepare(query).bind(...values).run();
+      try {
+        await d1.prepare(query).bind(...values).run();
+      } catch (err: any) {
+        if (
+          updates.drive_md5_checksum !== undefined &&
+          /no such column:\s*drive_md5_checksum/i.test(String(err?.message || ''))
+        ) {
+          const filteredEntries = Object.entries(updates).filter(
+            ([k]) => k !== 'shortcode' && k !== 'drive_md5_checksum'
+          );
+          const fClauses = filteredEntries.map(([k]) => `${k} = ?`);
+          const fValues = filteredEntries.map(([k, v]) => sanitizeD1Value(v, k));
+          fClauses.push('updated_at = ?');
+          fValues.push(nowIso, shortcode);
+          await d1.prepare(`UPDATE master_reels SET ${fClauses.join(', ')} WHERE shortcode = ?`).bind(...fValues).run();
+        } else {
+          throw err;
+        }
+      }
       return true;
     } else {
       const idx = store.masterReels.findIndex((r) => r.shortcode === shortcode);

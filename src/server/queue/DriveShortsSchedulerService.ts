@@ -23,6 +23,7 @@ import {
   getValidYouTubeAccessToken,
 } from '../services/googleAuthService';
 import { GlobalDuplicatePreventionService } from '../services/globalDuplicatePreventionService';
+import { PublishingDeduplicationGuard } from '../services/publishingDeduplicationGuard';
 import { GlobalPublishingGateService } from '../services/globalPublishingGateService';
 import {
   DriveQueueItem,
@@ -610,12 +611,41 @@ export class DriveShortsSchedulerService {
         nextVideo.drive_filename,
         nextVideo.drive_file_id
       );
+      const fifoFingerprint = PublishingDeduplicationGuard.normalizeCandidateFingerprint({
+        shortcode: derivedShortcode,
+        driveFileId: nextVideo.drive_file_id,
+        driveFilename: nextVideo.drive_filename,
+        driveMd5Checksum: nextVideo.md5_checksum,
+      });
+      const fifoClaim = await PublishingDeduplicationGuard.tryClaimForPublishing(fifoFingerprint, {
+        source: 'SYNC_POLLING',
+        accountUsername: 'drive_fifo',
+        nowMs,
+      });
+      if (!fifoClaim.claimed) {
+        await Repository.skipDriveQueueItem(
+          nextVideo.drive_file_id,
+          fifoClaim.reason || 'Duplicate prevented by multi-key guard.'
+        ).catch(() => {});
+        await GlobalPublishingGateService.releasePublishReservation(reservationId);
+        reservationSettled = true;
+        return {
+          status: 'FAILED',
+          message: fifoClaim.reason || `Duplicate video skipped (${derivedShortcode}).`,
+          istDate: ctx.istDate,
+          istTime: ctx.istTime,
+          slot: assignedSlot,
+          publishedToday,
+        };
+      }
+
       if (reservationId) {
         const { bound } = await GlobalPublishingGateService.bindPublishReservationReelKey(reservationId, {
           shortcode: derivedShortcode.startsWith('drv_') ? undefined : derivedShortcode,
           driveFileId: nextVideo.drive_file_id,
         });
         if (!bound) {
+          await PublishingDeduplicationGuard.releaseFailedClaim(fifoFingerprint);
           reservationSettled = true;
           return {
             status: 'FAILED',
@@ -643,6 +673,9 @@ export class DriveShortsSchedulerService {
       });
 
       if (!publishRes.success) {
+        await PublishingDeduplicationGuard.releaseFailedClaim(fifoFingerprint, {
+          ambiguous: Boolean(publishRes.reconciliationRequired),
+        });
         if (publishRes.reconciliationRequired) {
           await GlobalPublishingGateService.markPublishReservationAmbiguous(reservationId, {
             reason: publishRes.error,
@@ -675,13 +708,14 @@ export class DriveShortsSchedulerService {
 
       const updatedCount = publishRes.quota?.successful_uploads_count ?? (publishedToday + 1);
 
-      // Record in Global Duplicate Prevention Registry
+      // Record in Global Duplicate Prevention Registry (with MD5 fingerprint)
       if (publishRes.youtubeVideoId) {
-        await GlobalDuplicatePreventionService.recordSuccessfulPublication({
-          shortcode: derivedShortcode,
+        await PublishingDeduplicationGuard.recordPublishedWithFingerprints({
+          fingerprint: fifoFingerprint,
           youtubeVideoId: publishRes.youtubeVideoId,
           youtubeVideoUrl: publishRes.youtubeVideoUrl || `https://youtube.com/shorts/${publishRes.youtubeVideoId}`,
-          driveFileId: nextVideo.drive_file_id,
+          acquisitionSource: 'SYNC_POLLING',
+          nowMs,
         });
       }
 

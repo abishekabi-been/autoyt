@@ -79,15 +79,29 @@ export class NewReelMonitorService {
       };
     }
 
+    const availability = await ApifyService.getApifyAvailabilityState({ nowMs });
+    if (availability.exhausted) {
+      return {
+        success: false,
+        error: `APIFY_BUDGET_EXHAUSTED: ${availability.reason}`,
+      };
+    }
+
+    const fundedIds = new Set(availability.fundedAccountIds);
+    const allAccounts = await Repository.listApifyAccounts();
     let apifyAccount: ApifyAccount | null = null;
     if (source.assigned_apify_account_id) {
-      apifyAccount = await Repository.getApifyAccount(source.assigned_apify_account_id);
+      const assigned = allAccounts.find((a) => a.id === source.assigned_apify_account_id) || null;
+      if (assigned && (fundedIds.size === 0 || fundedIds.has(assigned.id))) {
+        apifyAccount = assigned;
+      }
     }
     if (!apifyAccount) {
-      apifyAccount = await Repository.getDefaultApifyAccount();
+      const fundedList = allAccounts.filter((a) => fundedIds.has(a.id));
+      apifyAccount = fundedList.find((a) => a.is_default) || fundedList[0] || (await Repository.getDefaultApifyAccount());
     }
     if (!apifyAccount) {
-      return { success: false, error: 'No active Apify account configured for scraping.' };
+      return { success: false, error: 'No active funded Apify account configured for scraping.' };
     }
 
     const actorId = source.scraper_actor_id || 'apify/instagram-scraper';
@@ -164,6 +178,7 @@ export class NewReelMonitorService {
 
       return { success: true, runId: run.runId };
     } catch (err: any) {
+      await ApifyService.markAccountQuotaExhaustedIfMatched(apifyAccount.id, err).catch(() => {});
       await Repository.finalizeApifyBudgetReservation({
         reservationId: reservation.reservationId,
         accountId: apifyAccount.id,
@@ -587,10 +602,27 @@ export class NewReelMonitorService {
     triggered: number;
     skippedPausedOrRecent: number;
     failed: number;
+    skippedDueToApifyExhaustion?: boolean;
     results: Array<{ sourceId: string; username: string; status: 'TRIGGERED' | 'SKIPPED' | 'FAILED'; reason?: string; runId?: string }>;
   }> {
     const nowMs = options.nowMs ?? Date.now();
+    const availability = await ApifyService.getApifyAvailabilityState({ nowMs });
     const sources = await Repository.listInstagramSources();
+    if (availability.exhausted) {
+      return {
+        sourcesEvaluated: sources.length,
+        triggered: 0,
+        skippedPausedOrRecent: sources.length,
+        failed: 0,
+        skippedDueToApifyExhaustion: true,
+        results: sources.map((s) => ({
+          sourceId: s.id,
+          username: s.username,
+          status: 'SKIPPED' as const,
+          reason: `Apify exhausted (${availability.reason}); Drive Reserve Mode handles scheduling cleanly.`,
+        })),
+      };
+    }
     const results: Array<{ sourceId: string; username: string; status: 'TRIGGERED' | 'SKIPPED' | 'FAILED'; reason?: string; runId?: string }> = [];
     let triggered = 0;
     let skipped = 0;

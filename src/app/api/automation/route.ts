@@ -30,6 +30,7 @@ export async function GET(request: NextRequest) {
           activeProfile?.last_attempted_check_at ||
           null,
         readiness,
+        driveReserve: readiness.drive_reserve,
         is_production: process.env.NODE_ENV === 'production',
         is_staging:
           process.env.ENVIRONMENT === 'staging' ||

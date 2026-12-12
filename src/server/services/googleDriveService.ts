@@ -111,14 +111,19 @@ export class GoogleDriveService {
   /**
    * Finds an existing folder by name or creates it in Google Drive root
    */
-  static async getOrCreateFolder(folderName: string, accessToken: string): Promise<string> {
+  static async getOrCreateFolder(
+    folderName: string,
+    accessToken: string,
+    fetchFn?: typeof fetch
+  ): Promise<string> {
+    const safeFetch = resolveSafeFetch(fetchFn);
     const cleanName = folderName.replace(/'/g, "\\'");
     const query = `name = '${cleanName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
     const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
       query
     )}&fields=files(id,name)`;
 
-    const res = await fetch(searchUrl, {
+    const res = await safeFetch(searchUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
@@ -133,7 +138,7 @@ export class GoogleDriveService {
     }
 
     // Create new folder
-    const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
+    const createRes = await safeFetch('https://www.googleapis.com/drive/v3/files', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,

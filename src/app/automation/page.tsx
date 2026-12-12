@@ -5,6 +5,7 @@ import { AutomationSettings, InstagramAccount, ExecutionReadiness } from '@/type
 import { AutomationSettingsForm } from '@/components/automation/AutomationSettingsForm';
 import { PublishingSchedulePanel } from '@/components/automation/PublishingSchedulePanel';
 import { WorkflowEndpointsCard } from '@/components/automation/WorkflowEndpointsCard';
+import { DriveReserveStatusBanner } from '@/components/common/DriveReserveStatusBanner';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import {
   PageLoadingSkeleton,
@@ -112,6 +113,12 @@ export default function AutomationPage() {
           }
         />
       )}
+
+      <DriveReserveStatusBanner
+        driveReserve={readiness?.drive_reserve}
+        showWhenStandbyZero
+        compact
+      />
 
       {/* Configurable Publishing Schedule Panel */}
       <PublishingSchedulePanel onUpdate={fetchData} />

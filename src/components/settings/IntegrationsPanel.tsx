@@ -24,6 +24,7 @@ import { authFetch } from '@/lib/clientAuthFetch';
 import { fetchJsonWithTimeout } from '@/lib/apiClient';
 import type { OAuthBannerFeedback } from '@/lib/oauthFeedback';
 import { OAuthRenewalManager } from '@/components/settings/OAuthRenewalManager';
+import { DriveReserveStatusBanner } from '@/components/common/DriveReserveStatusBanner';
 import { formatIstTimestamp } from '@/lib/utils';
 import {
   IntegrationStatus,
@@ -346,6 +347,11 @@ export function IntegrationsPanel({
 
   return (
     <div className="space-y-6">
+      <DriveReserveStatusBanner
+        driveReserve={readiness?.drive_reserve}
+        showWhenStandbyZero
+        compact
+      />
       {oauthBanner && (
         <div
           role="status"

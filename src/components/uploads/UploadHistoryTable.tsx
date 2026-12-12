@@ -500,6 +500,11 @@ export function UploadHistoryTable({
                                   {job.publishing_mode === 'MANUAL_IMMEDIATE' ? 'Manual Immediate' : 'Scheduled Auto'}
                                 </span>
                               )}
+                              {job.media_source_type === 'DRIVE_RESERVE' && (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] font-semibold">
+                                  Drive Reserve
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -823,6 +828,11 @@ export function UploadHistoryTable({
                       {ytVisibility && job.youtube_video_url && (
                         <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[9px] font-bold uppercase">
                           {ytVisibility}
+                        </span>
+                      )}
+                      {job.media_source_type === 'DRIVE_RESERVE' && (
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[9px] font-semibold">
+                          Drive Reserve
                         </span>
                       )}
                     </div>

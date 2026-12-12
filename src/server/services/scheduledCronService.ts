@@ -10,6 +10,7 @@ import {
   MasterReelsBridgeSummary,
   SchedulerTickSummary,
 } from './automaticPipelineService';
+import { DriveReserveFallbackService, DriveReserveTickResult } from './driveReserveFallbackService';
 
 export interface WorkerScheduledEvent {
   cron: string;
@@ -35,6 +36,7 @@ export interface ScheduledCronExecutionResult {
   bridgeSummary?: MasterReelsBridgeSummary;
   autoTick?: SchedulerTickSummary;
   apifyPollSummary?: Awaited<ReturnType<typeof NewReelMonitorService.runDueMonitoringPolls>>;
+  driveReserveResult?: DriveReserveTickResult;
 }
 
 /**
@@ -176,24 +178,50 @@ export class ScheduledCronService {
 
     let lockSuccess = false;
     try {
+      const apifyState = await Repository.getApifyAvailabilityState(nowMs);
+      if (apifyState.exhausted) {
+        await DriveReserveFallbackService.logThrottledEvent(
+          'APIFY_QUOTA_EXHAUSTED',
+          apifyState.reason ||
+            'All enabled Apify accounts have reached their monthly budget/quota; live Apify scraping skipped and Drive Reserve Mode engaged.',
+          { apifyState },
+          nowMs
+        );
+      }
+
       // 1. Execute due Apify Instagram source monitoring polls independently of publish-slot timing
+      // (Automatically bypassed cleanly without errors when Apify is exhausted.)
       let apifyPollSummary: Awaited<ReturnType<typeof NewReelMonitorService.runDueMonitoringPolls>> | undefined;
       if (enableApifyMonitorCron) {
-        try {
-          console.log(`[Cloudflare Cron] Checking due Apify Instagram Sources monitoring polls...`);
-          apifyPollSummary = await NewReelMonitorService.runDueMonitoringPolls({
-            webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
-            fetchFn: options?.fetchFn,
-            nowMs,
-          });
+        if (apifyState.exhausted) {
+          apifyPollSummary = {
+            sourcesEvaluated: 0,
+            triggered: 0,
+            skippedPausedOrRecent: 0,
+            failed: 0,
+            skippedDueToApifyExhaustion: true,
+            results: [],
+          };
           console.log(
-            `[Cloudflare Cron] Apify due-poll summary: evaluated=${apifyPollSummary.sourcesEvaluated}, triggered=${apifyPollSummary.triggered}, skipped=${apifyPollSummary.skippedPausedOrRecent}, failed=${apifyPollSummary.failed}`
+            `[Cloudflare Cron] Apify quota exhausted (${apifyState.totalMonthlyUsageUsd.toFixed(2)}/${apifyState.totalMonthlyBudgetUsd.toFixed(2)} USD); bypassing live Apify polling and enabling Drive Reserve fallback.`
           );
-        } catch (pollErr) {
-          console.warn(
-            `[Cloudflare Cron] Apify due-poll error:`,
-            pollErr instanceof Error ? pollErr.message : String(pollErr)
-          );
+        } else {
+          try {
+            console.log(`[Cloudflare Cron] Checking due Apify Instagram Sources monitoring polls...`);
+            apifyPollSummary = await NewReelMonitorService.runDueMonitoringPolls({
+              webhookBaseUrl: env.NEXT_PUBLIC_APP_URL || process.env.NEXT_PUBLIC_APP_URL,
+              fetchFn: options?.fetchFn,
+              nowMs,
+            });
+            console.log(
+              `[Cloudflare Cron] Apify due-poll summary: evaluated=${apifyPollSummary.sourcesEvaluated}, triggered=${apifyPollSummary.triggered}, skipped=${apifyPollSummary.skippedPausedOrRecent}, failed=${apifyPollSummary.failed}`
+            );
+          } catch (pollErr) {
+            console.warn(
+              `[Cloudflare Cron] Apify due-poll error:`,
+              pollErr instanceof Error ? pollErr.message : String(pollErr)
+            );
+          }
         }
       }
 
@@ -234,8 +262,23 @@ export class ScheduledCronService {
         `[Cloudflare Cron] Auto-pipeline tick (${cronExpr}): ${autoTick.status} (${autoTick.advancedCount} advanced, ${autoTick.completedCount} completed, ${autoTick.recoveredCount} auto-recovered)`
       );
 
+      // 4B. Drive Reserve Fallback when Apify is exhausted and primary pipeline advanced 0 jobs this tick
+      let driveReserveResult: DriveReserveTickResult | undefined;
+      if (autoTick.advancedCount === 0 && apifyState.exhausted) {
+        driveReserveResult = await DriveReserveFallbackService.executeReservePublishTick({
+          nowMs,
+          fetchFn: options?.fetchFn,
+        });
+        console.log(
+          `[Cloudflare Cron] Drive Reserve tick (${cronExpr}): ${driveReserveResult.status} (${driveReserveResult.message})`
+        );
+      }
+
       // Preserve Cloudflare Worker subrequest budget: skip stacked secondary scans whenever a publish job ran this tick.
-      if (autoTick.advancedCount === 0) {
+      const reserveAttemptedPublish =
+        driveReserveResult &&
+        driveReserveResult.status !== 'SKIPPED';
+      if (autoTick.advancedCount === 0 && !reserveAttemptedPublish) {
         if (enableDriveShortsScheduler) {
           const driveResult = await DriveShortsSchedulerService.processSchedulerTick({ nowMs });
           console.log(
@@ -244,7 +287,7 @@ export class ScheduledCronService {
         }
 
         // 5. Restrict legacy batch/profile sync publishing strictly to dedicated slot triggers (never */30 * * * *)
-        if (cronExpr !== '*/30 * * * *') {
+        if (cronExpr !== '*/30 * * * *' && !apifyState.exhausted) {
           const result = await PipelineService.runSync({ force: false, skipAutomationLock: true });
           console.log(
             `[Cloudflare Cron] Slot profile check (${cronExpr}): Profiles: ${result.profilesChecked}, Detected: ${result.reelsDetected}`
@@ -265,6 +308,7 @@ export class ScheduledCronService {
         bridgeSummary,
         autoTick,
         apifyPollSummary,
+        driveReserveResult,
       };
     } finally {
       await Repository.releaseAutomationLock(lockSuccess).catch(() => {});

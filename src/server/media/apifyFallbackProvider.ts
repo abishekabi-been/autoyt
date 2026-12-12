@@ -364,15 +364,28 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
   ): Promise<ResolvedApifyCredential | null> {
     const safeFetch = resolveSafeFetch(fetchFn);
     try {
+      const availability = await ApifyService.getApifyAvailabilityState();
+
       let accounts = await Repository.listApifyAccounts();
+      const fundedSet = new Set(availability.fundedAccountIds);
       let activeAccounts = accounts.filter(
-        (a: ApifyAccount) => a.is_active && a.connection_status !== 'DISCONNECTED' && Boolean(a.encrypted_api_token)
+        (a: ApifyAccount) =>
+          a.is_active &&
+          (a.connection_status === 'CONNECTED' || a.connection_status === 'RATE_LIMITED') &&
+          Boolean(a.encrypted_api_token)
       );
-      if (activeAccounts.length === 0 && process.env.APIFY_API_TOKEN?.trim()) {
+      if (fundedSet.size > 0) {
+        const fundedActive = activeAccounts.filter((a: ApifyAccount) => fundedSet.has(a.id));
+        if (fundedActive.length > 0) {
+          activeAccounts = fundedActive;
+        }
+      }
+      if (activeAccounts.length === 0 && accounts.length === 0 && process.env.APIFY_API_TOKEN?.trim()) {
         await this.ensureApifyAccountFromEnvSecret(safeFetch);
         accounts = await Repository.listApifyAccounts();
         activeAccounts = accounts.filter(
-          (a: ApifyAccount) => a.is_active && a.connection_status !== 'DISCONNECTED' && Boolean(a.encrypted_api_token)
+          (a: ApifyAccount) =>
+            a.is_active && a.connection_status === 'CONNECTED' && Boolean(a.encrypted_api_token)
         );
       }
       const chosen = activeAccounts.find((a) => a.is_default) || activeAccounts[0] || null;
@@ -595,8 +608,24 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
       };
     }
 
-    // 2. Ensure Apify credentials exist before proceeding to paid fallback run
-    if (!cred) {
+    // 2. Ensure Apify credentials exist and have available budget before proceeding to paid fallback run
+    const availability = await ApifyService.getApifyAvailabilityState();
+    if (!cred || availability.exhausted) {
+      if (availability.exhausted && availability.enabledAccounts > 0) {
+        return {
+          success: false,
+          shortcode,
+          canonicalUrl,
+          provider: 'APIFY_FALLBACK',
+          status: 'APIFY_BUDGET_EXHAUSTED',
+          reason:
+            availability.reason ||
+            `APIFY_BUDGET_EXHAUSTED: Monthly budget ($${availability.totalMonthlyUsageUsd.toFixed(2)} / $${availability.totalMonthlyBudgetUsd.toFixed(2)}) reached limit.`,
+          requiresManualMedia: true,
+          fallbackTriggered: true,
+          primaryFailureStatus: options?.primaryFailureStatus,
+        };
+      }
       return {
         success: false,
         shortcode,
@@ -715,12 +744,17 @@ export class ApifyReelFallbackProvider implements IMediaProvider {
       } catch (startErr) {
         await finalizeReservation(`failed_start_${shortcode}_${Date.now()}`, 0, 0);
         const msg = sanitizeErrorMessage(startErr, 'Failed to invoke Apify fallback actor.');
+        const isQuota = await ApifyService.markAccountQuotaExhaustedIfMatched(cred.accountId, msg);
         return {
           success: false,
           shortcode,
           canonicalUrl,
           provider: 'APIFY_FALLBACK',
-          status: msg.includes('429') ? 'RATE_LIMITED' : 'ERROR',
+          status: isQuota
+            ? 'APIFY_BUDGET_EXHAUSTED'
+            : msg.includes('429')
+            ? 'RATE_LIMITED'
+            : 'ERROR',
           reason: msg,
           requiresManualMedia: true,
           fallbackTriggered: true,

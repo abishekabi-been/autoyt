@@ -12,6 +12,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       {
         success: true,
+        driveReserve: metrics.drive_reserve ?? metrics.readiness?.drive_reserve,
         metrics: {
           ...metrics,
           active_account: metrics.active_account

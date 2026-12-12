@@ -13,7 +13,9 @@ import {
   normalizeSourceHandle,
 } from './rightsPolicyService';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
+import { PublishingDeduplicationGuard } from './publishingDeduplicationGuard';
 import { GlobalPublishingGateService } from './globalPublishingGateService';
+import { ApifyService } from './apifyService';
 import { AiMetadataCoordinator } from './aiMetadataCoordinator';
 import { GoogleDriveService } from './googleDriveService';
 import { YouTubeService } from './youtubeService';
@@ -512,6 +514,41 @@ export class AutomaticPipelineService {
     };
 
     try {
+      // 1b. Early multi-key anti-duplication guard (blocks duplicates across reel_id, drive_file_id, md5, URL)
+      const earlyFingerprint = PublishingDeduplicationGuard.normalizeCandidateFingerprint({
+        shortcode,
+        reelId: initialJob.reel_id,
+        canonicalUrl: initialJob.original_reel_url,
+        driveFileId: initialJob.drive_file_id,
+        driveMd5Checksum: initialJob.drive_md5_checksum,
+      });
+      const earlyDup = await PublishingDeduplicationGuard.isAlreadyPublishedOrClaimed(earlyFingerprint, {
+        excludeJobId: initialJob.id,
+        nowMs,
+      });
+      if (earlyDup.blocked && earlyDup.reasonCode === 'DUPLICATE_ALREADY_PUBLISHED') {
+        const skipped =
+          (await Repository.updateUploadJob(initialJob.id, {
+            status: 'COMPLETED',
+            youtube_video_id: earlyDup.existingYoutubeVideoId || initialJob.youtube_video_id,
+            youtube_video_url: earlyDup.existingYoutubeVideoId
+              ? `https://youtube.com/shorts/${earlyDup.existingYoutubeVideoId}`
+              : initialJob.youtube_video_url,
+            completed_at: new Date(nowMs).toISOString(),
+            error_details: null,
+          })) || initialJob;
+        await Repository.logActivity(
+          'DUPLICATE_PUBLISH_PREVENTED',
+          earlyDup.reason || `Skipped duplicate job #${shortcode}.`,
+          initialJob.account_username
+        ).catch(() => {});
+        return {
+          job: skipped,
+          action: 'RECONCILED_EXISTING',
+          message: earlyDup.reason || `Duplicate publish prevented for #${shortcode}.`,
+        };
+      }
+
       let job = (await Repository.getUploadJobById(initialJob.id)) || initialJob;
 
       // 1. Validate / resolve rights via per-Reel confirmation OR active scoped source authorization
@@ -650,17 +687,20 @@ export class AutomaticPipelineService {
               driveToken
             );
 
+        let archivedMd5: string | null = null;
         if (!options?.sandbox) {
           const driveMeta = await GoogleDriveService.getFileMetadata(driveResult.fileId, driveToken);
           if (driveMeta.trashed || driveMeta.sizeBytes <= 0) {
             throw new Error(`Google Drive archive verification failed for ${driveResult.fileId}.`);
           }
+          archivedMd5 = driveMeta.md5Checksum?.trim().toLowerCase() || null;
         }
 
         job = (await Repository.updateUploadJob(job.id, {
           status: 'DRIVE_ARCHIVED',
           drive_file_id: driveResult.fileId,
           drive_file_url: driveResult.webViewLink || `https://drive.google.com/file/d/${driveResult.fileId}/view`,
+          drive_md5_checksum: archivedMd5,
           media_size_bytes: driveResult.sizeBytes ?? job.media_size_bytes,
           error_details: null,
         })) || job;
@@ -794,7 +834,60 @@ export class AutomaticPipelineService {
         activeReservationId = gate.reservationId;
       }
 
-      // 6. Queue -> Upload to YouTube (Staging ALWAYS private)
+      // 6. Atomic multi-key claim -> Queue -> Upload to YouTube (Staging ALWAYS private)
+      const claimFingerprint = PublishingDeduplicationGuard.normalizeCandidateFingerprint({
+        shortcode,
+        reelId: job.reel_id,
+        canonicalUrl: job.original_reel_url,
+        driveFileId: job.drive_file_id,
+        driveMd5Checksum: job.drive_md5_checksum,
+      });
+      const claimSource =
+        job.media_source_type === 'DRIVE_RESERVE'
+          ? 'DRIVE_RESERVE'
+          : job.media_source_type === 'APIFY_MONITOR'
+          ? 'APIFY_MONITOR'
+          : 'MANUAL_SUBMISSION';
+
+      const preUploadClaim = await PublishingDeduplicationGuard.tryClaimForPublishing(claimFingerprint, {
+        jobId: job.id,
+        excludeJobId: job.id,
+        source: claimSource,
+        accountUsername: job.account_username,
+        nowMs,
+      });
+      if (!preUploadClaim.claimed) {
+        await releaseReservation();
+        reservationSettled = true;
+        if (preUploadClaim.reasonCode === 'DUPLICATE_ALREADY_PUBLISHED' && preUploadClaim.existingYoutubeVideoId) {
+          const dupDone =
+            (await Repository.updateUploadJob(job.id, {
+              status: 'COMPLETED',
+              youtube_video_id: preUploadClaim.existingYoutubeVideoId,
+              youtube_video_url: `https://youtube.com/shorts/${preUploadClaim.existingYoutubeVideoId}`,
+              completed_at: new Date(nowMs).toISOString(),
+              error_details: null,
+            })) || job;
+          return {
+            job: dupDone,
+            action: 'RECONCILED_EXISTING',
+            message: preUploadClaim.reason || `Duplicate publish prevented for #${shortcode}.`,
+          };
+        }
+        const dupHeld =
+          (await Repository.updateUploadJob(job.id, {
+            status: 'PERMANENTLY_FAILED',
+            last_error_code: 'DUPLICATE_PUBLISH_PREVENTED',
+            permanent_failure_reason: preUploadClaim.reason || 'Duplicate video blocked before YouTube upload.',
+            error_details: preUploadClaim.reason || 'Duplicate video blocked before YouTube upload.',
+          })) || job;
+        return {
+          job: dupHeld,
+          action: 'PERMANENTLY_FAILED',
+          message: preUploadClaim.reason || 'Duplicate video blocked before YouTube upload.',
+        };
+      }
+
       const isStagingEnv =
         process.env.ENVIRONMENT === 'staging' ||
         process.env.PASSIVE_STAGING_MODE === 'true';
@@ -815,32 +908,41 @@ export class AutomaticPipelineService {
       const ytStreamUrl = GoogleDriveService.getMediaDownloadUrl(job.drive_file_id!);
       const ytStreamHeaders = GoogleDriveService.getAuthHeaders(driveToken);
 
-      const ytResult = await YouTubeService.streamVideoToYouTube(
-        ytStreamUrl,
-        {
-          title: resolvedAiMeta.title,
-          description: resolvedAiMeta.description,
-          tags: resolvedAiMeta.tags,
-          categoryId: resolvedAiMeta.categoryId,
-          requireValidatedMetadata: true,
-          requireValidatedRights: !options?.sandbox,
-          rightsConfirmed: Boolean(job.rights_confirmed),
-          rightsStatus: job.rights_status || 'PENDING_RIGHTS_REVIEW',
-          rightsEvidence: job.rights_evidence || undefined,
-          username: job.account_username,
-          privacyStatus: targetVisibility,
-        },
-        youtubeToken,
-        {
-          sourceHeaders: ytStreamHeaders,
-          onSessionInitiated: async (sessionUri) => {
-            const enc = sessionUri ? encryptToken(sessionUri) : null;
-            await Repository.updateUploadJob(job.id, {
-              encrypted_youtube_upload_session_uri: enc,
-            });
+      let ytResult: Awaited<ReturnType<typeof YouTubeService.streamVideoToYouTube>>;
+      try {
+        ytResult = await YouTubeService.streamVideoToYouTube(
+          ytStreamUrl,
+          {
+            title: resolvedAiMeta.title,
+            description: resolvedAiMeta.description,
+            tags: resolvedAiMeta.tags,
+            categoryId: resolvedAiMeta.categoryId,
+            requireValidatedMetadata: true,
+            requireValidatedRights: !options?.sandbox,
+            rightsConfirmed: Boolean(job.rights_confirmed),
+            rightsStatus: job.rights_status || 'PENDING_RIGHTS_REVIEW',
+            rightsEvidence: job.rights_evidence || undefined,
+            username: job.account_username,
+            privacyStatus: targetVisibility,
           },
-        }
-      );
+          youtubeToken,
+          {
+            sourceHeaders: ytStreamHeaders,
+            onSessionInitiated: async (sessionUri) => {
+              const enc = sessionUri ? encryptToken(sessionUri) : null;
+              await Repository.updateUploadJob(job.id, {
+                encrypted_youtube_upload_session_uri: enc,
+              });
+            },
+          }
+        );
+      } catch (ytUploadErr) {
+        const ytClassified = classifyPipelineError(ytUploadErr);
+        await PublishingDeduplicationGuard.releaseFailedClaim(claimFingerprint, {
+          ambiguous: Boolean(ytClassified.requiresAmbiguousReconcile),
+        });
+        throw ytUploadErr;
+      }
 
       // 7. Transition to YOUTUBE_PROCESSING and verify post-transcode readiness -> COMPLETED
       job = (await Repository.updateUploadJob(job.id, {
@@ -1028,30 +1130,40 @@ export class AutomaticPipelineService {
     })) || job;
 
     await Repository.recordReel(`reel_${shortcode}`, undefined, job.original_reel_url);
-    await GlobalDuplicatePreventionService.recordSuccessfulPublication({
+    const completionFingerprint = PublishingDeduplicationGuard.normalizeCandidateFingerprint({
       shortcode,
+      reelId: job.reel_id,
+      canonicalUrl: job.original_reel_url,
+      driveFileId: job.drive_file_id,
+      driveMd5Checksum: job.drive_md5_checksum,
+    });
+    const completionSource =
+      job.media_source_type === 'DRIVE_RESERVE'
+        ? 'DRIVE_RESERVE'
+        : job.media_source_type === 'APIFY_MONITOR'
+        ? 'APIFY_MONITOR'
+        : 'MANUAL_SUBMISSION';
+
+    await PublishingDeduplicationGuard.recordPublishedWithFingerprints({
+      fingerprint: completionFingerprint,
       youtubeVideoId: params.videoId,
       youtubeVideoUrl: effectiveUrl,
-      driveFileId: job.drive_file_id || undefined,
+      acquisitionSource: completionSource,
       jobId: job.id,
+      privacyStatus: verifiedPrivacy as PublishingVisibility,
+      nowMs: params.nowMs,
     });
-    await Repository.updateMasterReelStatus(shortcode, {
-      acquisition_status: 'ARCHIVED',
-      publishing_status: 'PUBLISHED',
-      youtube_video_id: params.videoId,
-      youtube_video_url: effectiveUrl,
-      drive_file_id: job.drive_file_id || undefined,
-      rights_confirmed: Boolean(job.rights_confirmed),
-      rights_status: job.rights_confirmed ? 'RIGHTS_CONFIRMED' : undefined,
-      published_at: new Date(params.nowMs).toISOString(),
-      last_error: null,
-    }).catch(() => false);
 
     await Repository.logActivity(
       'YOUTUBE_UPLOAD',
-      `Completed YouTube Short (${verifiedPrivacy}) for #${shortcode}: ${params.videoId}`,
+      `${job.media_source_type === 'DRIVE_RESERVE' ? '[Drive Reserve Auto] ' : ''}Completed YouTube Short (${verifiedPrivacy}) for #${shortcode}: ${params.videoId}`,
       job.account_username,
-      { videoId: params.videoId, videoUrl: effectiveUrl, autoRecovered: Boolean(params.autoRecovered) }
+      {
+        videoId: params.videoId,
+        videoUrl: effectiveUrl,
+        autoRecovered: Boolean(params.autoRecovered),
+        driveReserve: job.media_source_type === 'DRIVE_RESERVE',
+      }
     );
 
     return completedJob;
@@ -1292,6 +1404,7 @@ export class AutomaticPipelineService {
       ? { allowed: true, code: 'ALLOWED', reason: 'Explicit override' }
       : await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
+    const apifyAvailability = await ApifyService.getApifyAvailabilityState({ nowMs });
     const allJobs = await Repository.getUploadJobs();
     const getCandidatePriority = (j: UploadJob): number => {
       if (
@@ -1319,6 +1432,14 @@ export class AutomaticPipelineService {
           return false;
         }
         if (j.rights_status === 'RIGHTS_REJECTED') {
+          return false;
+        }
+        if (
+          apifyAvailability.exhausted &&
+          !j.drive_file_id &&
+          !j.youtube_video_id &&
+          j.media_source_type === 'APIFY_MONITOR'
+        ) {
           return false;
         }
         if (RETRYABLE_STATES.has(j.status)) {
