@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useEffect, useState, useCallback, Suspense } from 'react';
-import { MonitoredProfile } from '@/types';
-import { ProfileCard } from '@/components/profiles/ProfileCard';
+import { DriveReserveStatus, MonitoredProfile } from '@/types';
+import { ProfileCard, ProfileApifyAvailabilitySummary } from '@/components/profiles/ProfileCard';
 import { AddProfileModal } from '@/components/profiles/AddProfileModal';
 import { Plus, ShieldCheck, RefreshCw, Link2 } from 'lucide-react';
 import { Instagram } from '@/components/ui/Icons';
@@ -15,6 +15,8 @@ import {
 
 function ProfilesContent() {
   const [profiles, setProfiles] = useState<MonitoredProfile[]>([]);
+  const [apifyAvailability, setApifyAvailability] = useState<ProfileApifyAvailabilitySummary | null>(null);
+  const [driveReserve, setDriveReserve] = useState<DriveReserveStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -30,10 +32,14 @@ function ProfilesContent() {
       const res = await fetchJsonWithTimeout<{
         success: boolean;
         profiles?: MonitoredProfile[];
+        apify_availability?: ProfileApifyAvailabilitySummary;
+        drive_reserve?: DriveReserveStatus;
         error?: string;
       }>('/api/profiles');
       if (res.ok && res.data?.success && res.data.profiles) {
         setProfiles(res.data.profiles);
+        setApifyAvailability(res.data.apify_availability ?? null);
+        setDriveReserve(res.data.drive_reserve ?? null);
         setLoadError(null);
       } else {
         setLoadError(res.error || res.data?.error || 'Failed to load monitored profiles.');
@@ -87,10 +93,16 @@ function ProfilesContent() {
   };
 
   const handleCheckNow = async (id: string) => {
-    const res = await fetchJsonWithTimeout<{ success: boolean; message?: string; error?: string }>(
+    const res = await fetchJsonWithTimeout<{
+      success: boolean;
+      message?: string;
+      error?: string;
+      runId?: string;
+      apifyRunStatus?: string;
+    }>(
       `/api/profiles/${id}/check`,
       { method: 'POST' },
-      15000
+      25000
     );
     if (res.ok && res.data?.success) {
       setBannerNotice({
@@ -98,11 +110,36 @@ function ProfilesContent() {
         message: res.data.message || 'Public profile reachability probe completed.',
       });
       await fetchProfiles();
+
+      // If Apify scraping run is still in-flight, poll cleanly until completion
+      if (
+        res.data.runId &&
+        (res.data.apifyRunStatus === 'RUNNING' || res.data.apifyRunStatus === 'READY')
+      ) {
+        for (let attempt = 0; attempt < 15; attempt++) {
+          await new Promise((r) => setTimeout(r, 3000));
+          const poll = await fetchJsonWithTimeout<{
+            success: boolean;
+            completed?: boolean;
+            message?: string;
+            error?: string;
+          }>(`/api/profiles/${id}/check?runId=${encodeURIComponent(res.data.runId)}`, undefined, 15000);
+          if (poll.ok && poll.data?.completed) {
+            setBannerNotice({
+              type: poll.data.success ? 'success' : 'error',
+              message: poll.data.error || poll.data.message || 'Apify discovery finished.',
+            });
+            await fetchProfiles();
+            break;
+          }
+        }
+      }
     } else {
       setBannerNotice({
         type: 'error',
-        message: res.error || res.data?.error || 'Profile check failed.',
+        message: res.error || res.data?.error || res.data?.message || 'Profile check failed.',
       });
+      await fetchProfiles();
     }
   };
 
@@ -237,6 +274,8 @@ function ProfilesContent() {
             <div key={p.id} className="space-y-2">
               <ProfileCard
                 profile={p}
+                apifyAvailability={apifyAvailability}
+                driveReserve={driveReserve}
                 onActivate={handleActivate}
                 onTogglePause={handleTogglePause}
                 onCheckNow={handleCheckNow}

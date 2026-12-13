@@ -15,11 +15,21 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { Instagram } from '@/components/ui/Icons';
-import { MonitoredProfile, ProfileMonitoringStatus } from '@/types';
+import { DriveReserveStatus, MonitoredProfile, ProfileMonitoringStatus } from '@/types';
 import { formatRelativeTime } from '@/lib/utils';
+
+export interface ProfileApifyAvailabilitySummary {
+  exhausted: boolean;
+  fundedAccounts: number;
+  enabledAccounts: number;
+  totalMonthlyBudgetUsd: number;
+  remainingMonthlyBudgetUsd: number;
+}
 
 interface ProfileCardProps {
   profile: MonitoredProfile;
+  apifyAvailability?: ProfileApifyAvailabilitySummary | null;
+  driveReserve?: DriveReserveStatus | null;
   onActivate: (id: string) => Promise<void>;
   onTogglePause: (id: string, pause: boolean) => Promise<void>;
   onCheckNow: (id: string) => Promise<void>;
@@ -80,6 +90,8 @@ function getStatusBadge(
 
 export function ProfileCard({
   profile,
+  apifyAvailability,
+  driveReserve,
   onActivate,
   onTogglePause,
   onCheckNow,
@@ -261,9 +273,19 @@ export function ProfileCard({
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-zinc-500">Fallback:</span>
-              <span className="text-[10px] text-cyan-300 font-medium">
-                {profile.linked_instagram_source_id
-                  ? 'Apify linked (budget-capped)'
+              <span
+                className={`text-[10px] font-medium ${
+                  apifyAvailability?.exhausted ? 'text-amber-300' : 'text-cyan-300'
+                }`}
+              >
+                {apifyAvailability?.exhausted
+                  ? driveReserve?.fallbackActive
+                    ? `Apify exhausted • Drive Reserve (${driveReserve.unpublishedDriveCount})`
+                    : 'Apify exhausted • Reserve empty'
+                  : profile.linked_instagram_source_id
+                  ? apifyAvailability
+                    ? `Apify linked ($${apifyAvailability.remainingMonthlyBudgetUsd.toFixed(2)} remaining)`
+                    : 'Apify linked (active)'
                   : 'Apify eligible, subject to budget'}
               </span>
             </div>

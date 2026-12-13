@@ -8,9 +8,19 @@ export async function GET(request: NextRequest) {
   if (authError) return authError;
 
   try {
-    const profiles = await Repository.getMonitoredProfiles();
+    const [profiles, apifyAvailability, driveReserve] = await Promise.all([
+      Repository.getMonitoredProfiles(),
+      Repository.getApifyAvailabilityState().catch(() => undefined),
+      Repository.getDriveReserveSummary().catch(() => undefined),
+    ]);
     return NextResponse.json(
-      { success: true, count: profiles.length, profiles },
+      {
+        success: true,
+        count: profiles.length,
+        profiles,
+        apify_availability: apifyAvailability,
+        drive_reserve: driveReserve,
+      },
       { headers: NO_STORE_HEADERS }
     );
   } catch (error) {

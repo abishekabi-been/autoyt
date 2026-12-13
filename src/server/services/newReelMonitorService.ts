@@ -16,7 +16,7 @@ import { sanitizeErrorMessage } from '@/lib/security';
 import { Repository } from '../db/repository';
 import { ApifyService, ApifyDatasetItem } from './apifyService';
 import { decryptToken } from '@/lib/crypto';
-import { MasterReel, InstagramSource, ApifyAccount } from '@/types';
+import { MasterReel, InstagramSource, ApifyAccount, MonitoredProfile } from '@/types';
 import { GlobalDuplicatePreventionService } from './globalDuplicatePreventionService';
 
 export interface NewReelDiscoveryResult {
@@ -64,7 +64,7 @@ export class NewReelMonitorService {
       fetchFn?: typeof fetch;
       nowMs?: number;
     } = {}
-  ): Promise<{ success: boolean; runId?: string; error?: string }> {
+  ): Promise<{ success: boolean; runId?: string; accountId?: string; error?: string }> {
     const nowMs = options.nowMs ?? Date.now();
     const source = await Repository.getInstagramSource(sourceId);
     if (!source || !source.is_monitoring_enabled) {
@@ -176,7 +176,7 @@ export class NewReelMonitorService {
         });
       }
 
-      return { success: true, runId: run.runId };
+      return { success: true, runId: run.runId, accountId: apifyAccount.id };
     } catch (err: any) {
       await ApifyService.markAccountQuotaExhaustedIfMatched(apifyAccount.id, err).catch(() => {});
       await Repository.finalizeApifyBudgetReservation({
@@ -557,10 +557,17 @@ export class NewReelMonitorService {
     });
 
     if (source.monitored_profile_id) {
-      const linkedProfile = await Repository.getMonitoredProfileById(source.monitored_profile_id);
+      const [linkedProfile, refreshedSource] = await Promise.all([
+        Repository.getMonitoredProfileById(source.monitored_profile_id),
+        Repository.getInstagramSource(source.id),
+      ]);
+      const latestDiscovered = Math.max(
+        (linkedProfile?.reels_detected_count || 0) + discoveryResult.newlyDiscoveredCount,
+        refreshedSource?.total_reels_discovered || 0
+      );
       await Repository.updateMonitoredProfile(source.monitored_profile_id, {
         status: 'ACTIVE',
-        status_reason: `Apify source synchronized cleanly (${discoveryResult.newlyDiscoveredCount} new Reels queued pending rights review).`,
+        status_reason: `Apify source synchronized cleanly (${latestDiscovered} discovered, ${discoveryResult.newlyDiscoveredCount} new Reels queued).`,
         provider_access_status: 'ACCESSIBLE',
         current_provider: 'APIFY_MONITOR',
         last_successful_check_at: completedIso,
@@ -568,8 +575,7 @@ export class NewReelMonitorService {
         last_provider_error: null,
         consecutive_failures: 0,
         next_retry_at: null,
-        reels_detected_count:
-          (linkedProfile?.reels_detected_count || 0) + discoveryResult.newlyDiscoveredCount,
+        reels_detected_count: latestDiscovered,
       });
     }
 
@@ -674,6 +680,238 @@ export class NewReelMonitorService {
       skippedPausedOrRecent: skipped,
       failed,
       results,
+    };
+  }
+
+  /**
+   * Checks a live Apify monitoring run and idempotently ingests its dataset once SUCCEEDED.
+   */
+  static async collectMonitoringRunResult(
+    sourceId: string,
+    runId: string,
+    options: {
+      accountId?: string;
+      fetchFn?: typeof fetch;
+      nowMs?: number;
+    } = {}
+  ): Promise<{
+    completed: boolean;
+    status: string;
+    newlyDiscoveredCount?: number;
+    message?: string;
+    error?: string;
+    result?: NewReelDiscoveryResult;
+  }> {
+    const nowMs = options.nowMs ?? Date.now();
+    const source = await Repository.getInstagramSource(sourceId);
+    if (!source) {
+      return { completed: true, status: 'FAILED', error: 'Instagram source not found.' };
+    }
+
+    const accountId = options.accountId || source.assigned_apify_account_id || undefined;
+    const account =
+      (accountId ? await Repository.getApifyAccount(accountId) : null) ||
+      (await Repository.getDefaultApifyAccount());
+    if (!account) {
+      return { completed: true, status: 'FAILED', error: 'No Apify account available to check run status.' };
+    }
+
+    const plainToken = decryptToken(account.encrypted_api_token);
+    const runStatus = await ApifyService.getRunStatus(plainToken, runId, options.fetchFn);
+
+    if (runStatus.status === 'SUCCEEDED' && runStatus.defaultDatasetId) {
+      const wh = await this.handleWebhookPayload(
+        {
+          eventType: 'ACTOR.RUN.SUCCEEDED',
+          eventData: {
+            actorRunId: runId,
+            actorId: runStatus.actorId || source.scraper_actor_id || 'apify/instagram-scraper',
+            defaultDatasetId: runStatus.defaultDatasetId,
+          },
+        },
+        {
+          sourceId: source.id,
+          accountId: account.id,
+          fetchFn: options.fetchFn,
+        }
+      );
+
+      if (!wh.success) {
+        return {
+          completed: true,
+          status: 'FAILED',
+          error: wh.message,
+          result: wh.result,
+        };
+      }
+
+      return {
+        completed: true,
+        status: 'SUCCEEDED',
+        newlyDiscoveredCount: wh.result?.newlyDiscoveredCount ?? 0,
+        message: wh.message,
+        result: wh.result,
+      };
+    }
+
+    if (
+      runStatus.status === 'FAILED' ||
+      runStatus.status === 'ABORTED' ||
+      runStatus.status === 'TIMED-OUT'
+    ) {
+      const errMsg = `Apify monitoring run ${runId} ended with status ${runStatus.status}.`;
+      const nowIso = new Date(nowMs).toISOString();
+      const nextFailures = (source.consecutive_failures || 0) + 1;
+      const nextRetryAt = Repository.computeRetryBackoffIso(nextFailures, nowMs);
+
+      await Repository.updateInstagramSource(source.id, {
+        consecutive_failures: nextFailures,
+        next_retry_at: nextRetryAt,
+        provider_access_status: 'TRANSIENT_ERROR',
+        last_error: errMsg,
+      }).catch(() => undefined);
+
+      if (source.monitored_profile_id) {
+        await Repository.updateMonitoredProfile(source.monitored_profile_id, {
+          current_provider: 'APIFY_MONITOR',
+          provider_access_status: 'TRANSIENT_ERROR',
+          last_checked_at: nowIso,
+          last_provider_error: errMsg,
+          consecutive_failures: nextFailures,
+          next_retry_at: nextRetryAt,
+        }).catch(() => undefined);
+      }
+
+      return { completed: true, status: runStatus.status, error: errMsg };
+    }
+
+    return { completed: false, status: runStatus.status || 'RUNNING' };
+  }
+
+  /**
+   * Executes "Check Now" for a monitored profile:
+   * - Never downgrades an APIFY_MONITOR profile back to PUBLIC_IG_NATIVE.
+   * - Automatically promotes LOGIN_GATED/RATE_LIMITED profiles to APIFY_MONITOR when Apify is available.
+   * - Triggers Apify Reels discovery and performs a bounded quick poll so discovered Reels populate cleanly.
+   * - Surfaces real Apify / Drive Reserve status if Apify credits are exhausted.
+   */
+  static async checkProfileWithApifyFallback(
+    profileId: string,
+    options: {
+      webhookBaseUrl?: string;
+      fetchFn?: typeof fetch;
+      nowMs?: number;
+      skipPollDelay?: boolean;
+      maxPollAttempts?: number;
+    } = {}
+  ): Promise<{
+    profile: MonitoredProfile;
+    apifyTriggered: boolean;
+    runId?: string;
+    apifyRunStatus?: string;
+    newlyDiscoveredCount?: number;
+    error?: string;
+  } | null> {
+    const nowMs = options.nowMs ?? Date.now();
+    const checked = await Repository.checkProfileNow(profileId, { nowMs });
+    if (!checked) return null;
+
+    if (checked.current_provider !== 'APIFY_MONITOR' || !checked.linked_instagram_source_id) {
+      return {
+        profile: checked,
+        apifyTriggered: false,
+      };
+    }
+
+    const avail = await ApifyService.getApifyAvailabilityState({ nowMs });
+    if (avail.exhausted) {
+      const refreshed = (await Repository.getMonitoredProfileById(profileId)) || checked;
+      return {
+        profile: refreshed,
+        apifyTriggered: false,
+        apifyRunStatus: 'BUDGET_EXHAUSTED',
+        error: avail.reason,
+      };
+    }
+
+    const source = await Repository.getInstagramSource(checked.linked_instagram_source_id);
+    if (!source) {
+      return {
+        profile: checked,
+        apifyTriggered: false,
+        error: 'Linked Apify source record not found.',
+      };
+    }
+
+    // Ensure monitoring is enabled on Check Now so active/promoted profiles actually run Apify discovery
+    if (!source.is_monitoring_enabled || source.last_error || (source.consecutive_failures || 0) > 0) {
+      await Repository.updateInstagramSource(source.id, {
+        is_monitoring_enabled: true,
+        consecutive_failures: 0,
+        next_retry_at: null,
+        last_error: null,
+      }).catch(() => undefined);
+    }
+
+    const triggerRes = await this.triggerMonitoringRun(source.id, {
+      webhookBaseUrl: options.webhookBaseUrl,
+      fetchFn: options.fetchFn,
+      nowMs,
+    });
+
+    if (!triggerRes.success || !triggerRes.runId) {
+      const errMsg = triggerRes.error || 'Failed to initiate Apify monitoring run.';
+      const afterAvail = await ApifyService.getApifyAvailabilityState({ nowMs }).catch(() => null);
+      const reserve = afterAvail?.exhausted
+        ? await Repository.getDriveReserveSummary(nowMs).catch(() => null)
+        : null;
+
+      await Repository.updateMonitoredProfile(profileId, {
+        status: checked.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE',
+        current_provider: 'APIFY_MONITOR',
+        provider_access_status: afterAvail?.exhausted ? 'RATE_LIMITED' : 'TRANSIENT_ERROR',
+        last_provider_error: errMsg,
+        status_reason: reserve?.reason || errMsg,
+      }).catch(() => undefined);
+
+      const finalProfile = (await Repository.getMonitoredProfileById(profileId)) || checked;
+      return {
+        profile: finalProfile,
+        apifyTriggered: false,
+        error: errMsg,
+      };
+    }
+
+    const maxPolls = options.maxPollAttempts ?? 3;
+    let lastStatus = 'RUNNING';
+    let newlyDiscoveredCount: number | undefined;
+    let runError: string | undefined;
+
+    for (let attempt = 0; attempt < maxPolls; attempt++) {
+      if (!options.skipPollDelay) {
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      const collected = await this.collectMonitoringRunResult(source.id, triggerRes.runId, {
+        accountId: triggerRes.accountId,
+        fetchFn: options.fetchFn,
+        nowMs: Date.now(),
+      });
+      lastStatus = collected.status;
+      if (collected.completed) {
+        newlyDiscoveredCount = collected.newlyDiscoveredCount;
+        runError = collected.error;
+        break;
+      }
+    }
+
+    const finalProfile = (await Repository.getMonitoredProfileById(profileId)) || checked;
+    return {
+      profile: finalProfile,
+      apifyTriggered: true,
+      runId: triggerRes.runId,
+      apifyRunStatus: lastStatus,
+      newlyDiscoveredCount,
+      error: runError,
     };
   }
 }

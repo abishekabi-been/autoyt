@@ -477,15 +477,22 @@ export class Repository {
     if (profile.status !== 'PAUSED' && linkedSource.is_monitoring_enabled) {
       const hasRepeatedFailure =
         (linkedSource.consecutive_failures || 0) >= 5 && Boolean(linkedSource.last_error);
+      const isAccessible = linkedSource.provider_access_status === 'ACCESSIBLE';
       return {
         ...linkedPatch,
         status: hasRepeatedFailure ? 'ERROR' : 'ACTIVE',
         current_provider: 'APIFY_MONITOR',
-        provider_access_status: hasRepeatedFailure ? 'TRANSIENT_ERROR' : 'APIFY_FALLBACK_ACTIVE',
+        provider_access_status: hasRepeatedFailure
+          ? 'TRANSIENT_ERROR'
+          : isAccessible
+          ? 'ACCESSIBLE'
+          : 'APIFY_FALLBACK_ACTIVE',
         last_provider_error: linkedSource.last_error || null,
         status_reason: linkedSource.last_error
           ? `Apify monitoring alert: ${linkedSource.last_error}`
-          : `Actively monitored via linked Apify source (@${linkedSource.username}).`,
+          : isAccessible
+          ? `Actively monitored via linked Apify source (@${linkedSource.username}).`
+          : `Apify fallback active via linked source (@${linkedSource.username}).`,
         consecutive_failures: linkedSource.consecutive_failures || 0,
         next_retry_at: linkedSource.next_retry_at ?? null,
       };
@@ -761,13 +768,36 @@ export class Repository {
           .run();
       }
 
+      let finalProfile = newProfile;
+      if (newProfile.status === 'RESTRICTED') {
+        const avail = await this.getApifyAvailabilityState().catch(() => null);
+        if (avail && !avail.exhausted && avail.fundedAccounts > 0) {
+          const promoted = await this.ensureInstagramSourceForProfile(newProfile.id, {
+            enableMonitoring: true,
+          }).catch(() => null);
+          if (promoted) {
+            finalProfile =
+              (await this.updateMonitoredProfile(newProfile.id, {
+                status: 'ACTIVE',
+                status_reason:
+                  'Public web probe gated by Instagram login wall; automatically promoted to Apify Reels monitoring.',
+                current_provider: 'APIFY_MONITOR',
+                provider_access_status: 'APIFY_FALLBACK_ACTIVE',
+                last_provider_error: null,
+                consecutive_failures: 0,
+                next_retry_at: null,
+              })) || promoted.profile;
+          }
+        }
+      }
+
       await this.logActivity(
         'PROFILE_ADDED',
-        `Added public profile @${username} (${cleanUrl}). Initial status: ${checkResult.status}`,
+        `Added public profile @${username} (${cleanUrl}). Initial status: ${finalProfile.status} (${finalProfile.current_provider || 'PUBLIC_IG_NATIVE'})`,
         username
       );
 
-      return newProfile;
+      return finalProfile;
     }
 
     // In-memory fallback (non-production only)
@@ -837,13 +867,36 @@ export class Repository {
       store.automation.active_account_id = newProfile.id;
     }
 
+    let finalInMemoryProfile = newProfile;
+    if (newProfile.status === 'RESTRICTED') {
+      const avail = await this.getApifyAvailabilityState().catch(() => null);
+      if (avail && !avail.exhausted && avail.fundedAccounts > 0) {
+        const promoted = await this.ensureInstagramSourceForProfile(newProfile.id, {
+          enableMonitoring: true,
+        }).catch(() => null);
+        if (promoted) {
+          finalInMemoryProfile =
+            (await this.updateMonitoredProfile(newProfile.id, {
+              status: 'ACTIVE',
+              status_reason:
+                'Public web probe gated by Instagram login wall; automatically promoted to Apify Reels monitoring.',
+              current_provider: 'APIFY_MONITOR',
+              provider_access_status: 'APIFY_FALLBACK_ACTIVE',
+              last_provider_error: null,
+              consecutive_failures: 0,
+              next_retry_at: null,
+            })) || promoted.profile;
+        }
+      }
+    }
+
     await this.logActivity(
       'PROFILE_ADDED',
-      `Added public profile @${username} (${cleanUrl}). Initial status: ${checkResult.status}`,
+      `Added public profile @${username} (${cleanUrl}). Initial status: ${finalInMemoryProfile.status} (${finalInMemoryProfile.current_provider || 'PUBLIC_IG_NATIVE'})`,
       username
     );
 
-    return newProfile;
+    return finalInMemoryProfile;
   }
 
   static async toggleProfileMonitoring(
@@ -854,17 +907,51 @@ export class Repository {
     if (!profile) return null;
 
     const status = pause ? 'PAUSED' : 'ACTIVE';
+    const isApify = Boolean(profile.linked_instagram_source_id) || profile.current_provider === 'APIFY_MONITOR';
     const status_reason = pause
       ? 'Monitoring paused by user.'
+      : isApify
+      ? 'Monitoring active via linked Apify source. Scheduled for next cycle.'
       : 'Monitoring resumed. Scheduled for next cycle.';
     const now = new Date().toISOString();
 
     const d1 = getD1Database();
     if (d1) {
-      await d1
-        .prepare('UPDATE monitored_profiles SET status = ?, status_reason = ?, updated_at = ? WHERE id = ?')
-        .bind(status, status_reason, now, id)
-        .run();
+      if (pause) {
+        await d1
+          .prepare('UPDATE monitored_profiles SET status = ?, status_reason = ?, updated_at = ? WHERE id = ?')
+          .bind(status, status_reason, now, id)
+          .run();
+      } else {
+        await d1
+          .prepare(
+            `UPDATE monitored_profiles
+             SET status = ?, status_reason = ?, last_provider_error = NULL,
+                 consecutive_failures = 0, next_retry_at = NULL, updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(status, status_reason, now, id)
+          .run();
+      }
+
+      // Sync linked instagram_sources monitoring state so Pause/Resume applies to Apify monitoring too
+      const sources = await this.listInstagramSources().catch(() => [] as InstagramSource[]);
+      const linkedSource =
+        sources.find((s) => profile.linked_instagram_source_id && s.id === profile.linked_instagram_source_id) ||
+        sources.find((s) => s.monitored_profile_id && s.monitored_profile_id === profile.id) ||
+        sources.find((s) => s.username.toLowerCase() === profile.username.toLowerCase());
+      if (linkedSource) {
+        await this.updateInstagramSource(linkedSource.id, {
+          is_monitoring_enabled: !pause,
+          ...(!pause
+            ? {
+                consecutive_failures: 0,
+                next_retry_at: null,
+                last_error: null,
+              }
+            : {}),
+        }).catch(() => undefined);
+      }
 
       await this.logActivity(
         pause ? 'PROFILE_PAUSED' : 'PROFILE_RESUMED',
@@ -872,12 +959,34 @@ export class Repository {
         profile.username
       );
 
-      return { ...profile, status, status_reason, updated_at: now };
+      return (await this.getMonitoredProfileById(id)) || { ...profile, status, status_reason, updated_at: now };
     }
 
-    profile.status = status;
-    profile.status_reason = status_reason;
-    profile.updated_at = now;
+    const memProfile = store.profiles.find((p) => p.id === id) || profile;
+    memProfile.status = status;
+    memProfile.status_reason = status_reason;
+    if (!pause) {
+      memProfile.last_provider_error = null;
+      memProfile.consecutive_failures = 0;
+      memProfile.next_retry_at = null;
+    }
+    memProfile.updated_at = now;
+
+    const linkedMemSource = store.instagramSources.find(
+      (s) =>
+        (profile.linked_instagram_source_id && s.id === profile.linked_instagram_source_id) ||
+        s.monitored_profile_id === profile.id ||
+        s.username.toLowerCase() === profile.username.toLowerCase()
+    );
+    if (linkedMemSource) {
+      linkedMemSource.is_monitoring_enabled = !pause;
+      if (!pause) {
+        linkedMemSource.consecutive_failures = 0;
+        linkedMemSource.next_retry_at = null;
+        linkedMemSource.last_error = null;
+      }
+      linkedMemSource.updated_at = now;
+    }
 
     await this.logActivity(
       pause ? 'PROFILE_PAUSED' : 'PROFILE_RESUMED',
@@ -885,7 +994,7 @@ export class Repository {
       profile.username
     );
 
-    return profile;
+    return (await this.getMonitoredProfileById(id)) || memProfile;
   }
 
   static async checkProfileNow(
@@ -896,6 +1005,109 @@ export class Repository {
     if (!profile) return null;
 
     const nowMs = options?.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const promoteToApifyMonitor = async (priorNativeReason?: string): Promise<MonitoredProfile | null> => {
+      const avail = await this.getApifyAvailabilityState(nowMs);
+      if (avail.enabledAccounts === 0) {
+        return null;
+      }
+
+      const unpauseOnPromotion = profile.status !== 'PAUSED';
+      const linked = await this.ensureInstagramSourceForProfile(id, {
+        enableMonitoring: unpauseOnPromotion,
+      });
+
+      if (avail.exhausted) {
+        const reserveSummary = await this.getDriveReserveSummary(nowMs).catch(() => null);
+        const exhaustMsg =
+          avail.reason ||
+          'All enabled Apify accounts have reached their monthly budget/quota limit.';
+        const statusReason =
+          reserveSummary?.reason ||
+          (priorNativeReason
+            ? `${priorNativeReason} Apify fallback linked but budget-exhausted.`
+            : exhaustMsg);
+
+        await this.updateInstagramSource(linked.source.id, {
+          last_attempted_at: nowIso,
+          provider_access_status: 'RATE_LIMITED',
+          last_error: exhaustMsg,
+        }).catch(() => undefined);
+
+        const updated = await this.updateMonitoredProfile(id, {
+          status: profile.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE',
+          status_reason: statusReason,
+          current_provider: 'APIFY_MONITOR',
+          provider_access_status: 'RATE_LIMITED',
+          last_checked_at: nowIso,
+          last_attempted_check_at: nowIso,
+          last_provider_error: exhaustMsg,
+          consecutive_failures: 0,
+          next_retry_at: null,
+        });
+
+        await this.logActivity(
+          'PROFILE_CHECKED',
+          `Check completed for @${profile.username} [APIFY_MONITOR / RATE_LIMITED]: ${statusReason}`,
+          profile.username
+        );
+
+        return updated;
+      }
+
+      await this.updateInstagramSource(linked.source.id, {
+        is_monitoring_enabled: unpauseOnPromotion ? true : linked.source.is_monitoring_enabled,
+        last_attempted_at: nowIso,
+        consecutive_failures: 0,
+        next_retry_at: null,
+        last_error: null,
+        provider_access_status:
+          linked.source.provider_access_status === 'ACCESSIBLE'
+            ? 'ACCESSIBLE'
+            : 'APIFY_FALLBACK_ACTIVE',
+      }).catch(() => undefined);
+
+      const isAccessible =
+        linked.source.provider_access_status === 'ACCESSIBLE' ||
+        (Boolean(linked.source.last_successful_at) && linked.source.total_reels_discovered > 0);
+      const nextAccess: ProviderAccessStatus = isAccessible ? 'ACCESSIBLE' : 'APIFY_FALLBACK_ACTIVE';
+      const statusReason = isAccessible
+        ? `Actively monitored via Apify source (@${linked.source.username}, ${linked.source.total_reels_discovered} Reels discovered).`
+        : priorNativeReason
+        ? `Public probe login-gated; promoted to Apify Reels monitoring (@${linked.source.username}).`
+        : `Apify monitoring active for @${linked.source.username}.`;
+
+      const updated = await this.updateMonitoredProfile(id, {
+        status: profile.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE',
+        status_reason: statusReason,
+        current_provider: 'APIFY_MONITOR',
+        provider_access_status: nextAccess,
+        last_checked_at: nowIso,
+        last_attempted_check_at: nowIso,
+        last_successful_check_at: isAccessible
+          ? linked.source.last_successful_at ?? nowIso
+          : profile.last_successful_check_at ?? null,
+        last_provider_error: null,
+        consecutive_failures: 0,
+        next_retry_at: null,
+      });
+
+      await this.logActivity(
+        'PROFILE_CHECKED',
+        `Check completed for @${profile.username} [${nextAccess}]: ${statusReason}`,
+        profile.username
+      );
+
+      return updated;
+    };
+
+    // If profile already uses APIFY_MONITOR or is linked to an Apify source, never regress to PUBLIC_IG_NATIVE.
+    if (profile.linked_instagram_source_id || profile.current_provider === 'APIFY_MONITOR') {
+      const promoted = await promoteToApifyMonitor();
+      if (promoted) return promoted;
+    }
+
     if (options?.respectCooldown) {
       if (profile.next_retry_at && Date.parse(profile.next_retry_at) > nowMs) {
         return profile;
@@ -919,6 +1131,18 @@ export class Repository {
         : res.status === 'ERROR'
         ? 'TRANSIENT_ERROR'
         : 'LOGIN_GATED');
+
+    if (
+      !isSuccess &&
+      (res.status === 'RESTRICTED' ||
+        providerAccessStatus === 'LOGIN_GATED' ||
+        providerAccessStatus === 'RATE_LIMITED')
+    ) {
+      const promoted = await promoteToApifyMonitor(res.status_reason);
+      if (promoted) {
+        return promoted;
+      }
+    }
 
     if (isSuccess) {
       await this.recordProviderCircuitSuccess('PUBLIC_IG_NATIVE', nowMs);
@@ -11043,18 +11267,15 @@ export class Repository {
         is_backfill_enabled: false,
         total_reels_discovered: 0,
         last_monitored_at: null,
-        last_error: profile.last_provider_error ?? null,
+        last_error: null,
         monitored_profile_id: profile.id,
         account_privacy: resolvedPrivacy,
-        provider_access_status:
-          profile.provider_access_status === 'LOGIN_GATED'
-            ? 'APIFY_FALLBACK_ACTIVE'
-            : profile.provider_access_status || 'APIFY_FALLBACK_ACTIVE',
+        provider_access_status: 'APIFY_FALLBACK_ACTIVE',
         privacy_source: resolvedPrivacySource,
         last_attempted_at: profile.last_attempted_check_at ?? null,
-        last_successful_at: profile.last_successful_check_at ?? null,
-        consecutive_failures: profile.consecutive_failures ?? 0,
-        next_retry_at: profile.next_retry_at ?? null,
+        last_successful_at: null,
+        consecutive_failures: 0,
+        next_retry_at: null,
         created_at: nowIso,
         updated_at: nowIso,
       };
@@ -11065,21 +11286,32 @@ export class Repository {
         monitored_profile_id: profile.id,
         account_privacy: resolvedPrivacy,
         privacy_source: resolvedPrivacySource,
+        ...(options?.enableMonitoring
+          ? {
+              is_monitoring_enabled: true,
+              last_error: null,
+              consecutive_failures: 0,
+              next_retry_at: null,
+            }
+          : {}),
       });
       source = (await this.getInstagramSource(source.id)) || source;
     }
 
     const updatedProfile =
       (await this.updateMonitoredProfile(profile.id, {
+        ...(options?.enableMonitoring ? { status: 'ACTIVE' } : {}),
         account_privacy: resolvedPrivacy,
         privacy_source: resolvedPrivacySource || undefined,
         linked_instagram_source_id: source.id,
         current_provider: 'APIFY_MONITOR',
+        last_provider_error: null,
+        consecutive_failures: 0,
+        next_retry_at: null,
         provider_access_status:
-          profile.provider_access_status === 'LOGIN_GATED' ||
-          profile.provider_access_status === 'RATE_LIMITED'
-            ? 'APIFY_FALLBACK_ACTIVE'
-            : profile.provider_access_status || 'APIFY_FALLBACK_ACTIVE',
+          source.provider_access_status === 'ACCESSIBLE'
+            ? 'ACCESSIBLE'
+            : 'APIFY_FALLBACK_ACTIVE',
       })) || profile;
 
     return { profile: updatedProfile, source, created };

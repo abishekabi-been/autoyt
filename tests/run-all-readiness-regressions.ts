@@ -47,6 +47,7 @@ const suites = [
   'tests/phase11l10b-ui-truth.test.ts',
   'tests/phase11l11-async-backfill-poll.test.ts',
   'tests/phase11l12-apify-exhausted-drive-fallback.test.ts',
+  'tests/profile-apify-promotion.test.ts',
 ];
 
 async function runCommand(file: string): Promise<{ file: string; code: number; stdout: string; stderr: string }> {
