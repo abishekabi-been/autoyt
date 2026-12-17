@@ -667,10 +667,12 @@ export class PipelineService {
 
     const automation = await Repository.getAutomationSettings();
 
-    // 1. Check automation enabled status
+    // 1. Check automation enabled status and hard pause kill-switch
     const isPassive =
       process.env.PASSIVE_STAGING_MODE === 'true' ||
       process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.PUBLISHING_PAUSED === 'true' ||
+      Boolean(automation.publishing_paused) ||
       process.env.ENVIRONMENT === 'staging';
 
     if (isPassive && !options?.sandbox) {

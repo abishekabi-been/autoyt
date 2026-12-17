@@ -20,6 +20,7 @@ export interface WorkerScheduledEvent {
 
 export interface WorkerCronEnv {
   ENVIRONMENT?: string;
+  PUBLISHING_PAUSED?: string;
   PASSIVE_STAGING_MODE?: string;
   DISABLE_SCHEDULED_POLLING?: string;
   DISABLE_AUTOMATIC_UPLOADS?: string;
@@ -86,6 +87,22 @@ export class ScheduledCronService {
       );
     }
 
+    const publishingPausedByEnv =
+      env.PUBLISHING_PAUSED === 'true' || process.env.PUBLISHING_PAUSED === 'true';
+
+    // Hard operator kill-switch: check PUBLISHING_PAUSED env or D1 publishing_paused before any cron work
+    const automation = await Repository.getAutomationSettings();
+    if (publishingPausedByEnv || automation.publishing_paused) {
+      console.log(
+        `[Cloudflare Cron] Publishing hard-paused (PUBLISHING_PAUSED=true); skipping all discovery, bridging, Drive reserve, and uploads for "${cronExpr}".`
+      );
+      return {
+        executed: false,
+        mode: 'HELD_GATE',
+        gateCode: 'PAUSED',
+      };
+    }
+
     const gate = await GlobalPublishingGateService.evaluatePublishGate({ nowMs });
 
     if (isStagingPassive) {
@@ -150,8 +167,6 @@ export class ScheduledCronService {
     }
 
     // Production / Active Environment scheduled execution:
-    // Hard automation kill-switch: when automation_settings.is_enabled = 0, run zero discovery, bridging, or publishing.
-    const automation = await Repository.getAutomationSettings();
     if (!automation.is_enabled) {
       console.log(
         `[Cloudflare Cron] Automation disabled (is_enabled = 0); skipping discovery, bridging, and publishing for "${cronExpr}".`

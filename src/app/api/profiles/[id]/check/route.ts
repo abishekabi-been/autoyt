@@ -68,10 +68,18 @@ export async function POST(
   if (
     process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
     process.env.PASSIVE_STAGING_MODE === 'true' ||
+    process.env.PUBLISHING_PAUSED === 'true' ||
     process.env.ENVIRONMENT === 'staging'
   ) {
     return NextResponse.json(
-      { success: false, error: 'Passive staging mode: live profile polling is disabled in staging.' },
+      { success: false, error: 'Publishing and profile polling are currently paused.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+  const automationCfg = await Repository.getAutomationSettings().catch(() => null);
+  if (automationCfg?.publishing_paused) {
+    return NextResponse.json(
+      { success: false, error: 'Publishing and profile polling are currently paused (PUBLISHING_PAUSED).' },
       { status: 403, headers: NO_STORE_HEADERS }
     );
   }

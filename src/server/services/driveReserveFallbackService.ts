@@ -399,6 +399,19 @@ export class DriveReserveFallbackService {
       duplicatesBlockedCount: 0,
     };
 
+    const automation = await Repository.getAutomationSettings();
+    if (
+      process.env.PUBLISHING_PAUSED === 'true' ||
+      automation.publishing_paused ||
+      !automation.is_enabled
+    ) {
+      return {
+        status: 'SKIPPED',
+        message: 'Publishing/automation is hard-paused; Drive Reserve skipped.',
+        ...counters,
+      };
+    }
+
     const apifyState = await Repository.getApifyAvailabilityState(nowMs);
     if (!apifyState.exhausted) {
       return {

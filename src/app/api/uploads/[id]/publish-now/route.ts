@@ -13,6 +13,21 @@ export async function POST(
   if (authError) return authError;
 
   const automationSettings = await Repository.getAutomationSettings().catch(() => null);
+  if (
+    process.env.PUBLISHING_PAUSED === 'true' ||
+    automationSettings?.publishing_paused
+  ) {
+    return NextResponse.json(
+      {
+        success: false,
+        mode: 'MANUAL_IMMEDIATE',
+        code: 'PUBLISHING_PAUSED',
+        manualPublishEnabled: false,
+        error: 'Global publishing kill-switch is active (PUBLISHING_PAUSED). All uploads are blocked.',
+      },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
   if (!automationSettings?.manual_publish_enabled) {
     return NextResponse.json(
       {

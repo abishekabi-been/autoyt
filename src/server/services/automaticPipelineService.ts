@@ -1399,6 +1399,24 @@ export class AutomaticPipelineService {
       };
     }
 
+    const automationCfg = await Repository.getAutomationSettings();
+    if (automationCfg.publishing_paused || process.env.PUBLISHING_PAUSED === 'true') {
+      return {
+        success: false,
+        status: 'IDLE',
+        reason: 'Publishing/automation is currently hard-paused (PUBLISHING_PAUSED).',
+        gateCode: 'PAUSED',
+        inspectedCount: 0,
+        advancedCount: 0,
+        completedCount: 0,
+        recoveredCount: 0,
+        heldAuthCount: 0,
+        retryScheduledCount: 0,
+        permanentlyFailedCount: 0,
+        results: [],
+      };
+    }
+
     const allowTestOverride = Boolean(options?.ignoreScheduleGateForApprovedManualTest && !isProductionRuntime());
     const gate = allowTestOverride
       ? { allowed: true, code: 'ALLOWED', reason: 'Explicit override' }

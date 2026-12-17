@@ -1834,7 +1834,7 @@ export class BackfillRepository {
       max_retries: Number(r.max_retries || 3),
       youtube_video_id: r.youtube_video_id,
       youtube_video_url: r.youtube_video_url,
-      youtube_privacy_status: r.youtube_privacy_status || 'public',
+      youtube_privacy_status: r.youtube_privacy_status || 'private',
       drive_file_id: r.drive_file_id,
       drive_file_url: r.drive_file_url,
       media_source_url: r.media_source_url,

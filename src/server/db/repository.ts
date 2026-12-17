@@ -1525,6 +1525,9 @@ export class Repository {
         process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
         process.env.ENVIRONMENT === 'staging' ||
         process.env.POLLING_INTERVAL_MINUTES === '0';
+      const publishingPaused =
+        Boolean(row.publishing_paused) || process.env.PUBLISHING_PAUSED === 'true';
+      const hardStopped = isPassive || publishingPaused;
 
       const rawInterval =
         row.polling_interval_minutes !== null && row.polling_interval_minutes !== undefined
@@ -1539,17 +1542,18 @@ export class Repository {
 
       return {
         id: row.id,
-        is_enabled: isPassive ? false : Boolean(row.is_enabled),
+        is_enabled: hardStopped ? false : Boolean(row.is_enabled),
         active_account_id: row.active_profile_id || null,
-        polling_interval_minutes: isPassive ? 0 : rawInterval,
+        polling_interval_minutes: hardStopped ? 0 : rawInterval,
         last_successful_check: latestSourcePoll,
-        is_running: isPassive ? false : Boolean(row.is_running),
+        is_running: hardStopped ? false : Boolean(row.is_running),
         lock_acquired_at: row.lock_acquired_at,
         max_uploads_per_day: Number(row.max_uploads_per_day || 2),
         default_visibility: row.default_visibility || 'private',
+        publishing_paused: publishingPaused,
         drive_folder_id: row.drive_folder_id || 'root',
         drive_folder_name: row.drive_folder_name || 'Instagram Reels Backup',
-        manual_publish_enabled: Boolean(row.manual_publish_enabled),
+        manual_publish_enabled: publishingPaused ? false : Boolean(row.manual_publish_enabled),
         manual_publish_updated_at: row.manual_publish_updated_at ?? null,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -1561,6 +1565,8 @@ export class Repository {
       process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
       process.env.ENVIRONMENT === 'staging' ||
       process.env.POLLING_INTERVAL_MINUTES === '0';
+    const publishingPaused =
+      Boolean(store.automation.publishing_paused) || process.env.PUBLISHING_PAUSED === 'true';
 
     const latestSourcePoll = this.pickLatestIsoTimestamp(
       store.automation.last_successful_check,
@@ -1571,14 +1577,15 @@ export class Repository {
       ])
     );
 
-    if (isPassive) {
+    if (isPassive || publishingPaused) {
       return {
         ...store.automation,
         is_enabled: false,
         is_running: false,
         polling_interval_minutes: 0,
         last_successful_check: latestSourcePoll,
-        manual_publish_enabled: Boolean(store.automation.manual_publish_enabled),
+        publishing_paused: publishingPaused,
+        manual_publish_enabled: publishingPaused ? false : Boolean(store.automation.manual_publish_enabled),
         manual_publish_updated_at: store.automation.manual_publish_updated_at ?? null,
       };
     }
@@ -1586,6 +1593,7 @@ export class Repository {
     return {
       ...store.automation,
       last_successful_check: latestSourcePoll,
+      publishing_paused: false,
       manual_publish_enabled: Boolean(store.automation.manual_publish_enabled),
       manual_publish_updated_at: store.automation.manual_publish_updated_at ?? null,
     };
@@ -1645,25 +1653,48 @@ export class Repository {
         updated_at: new Date().toISOString(),
       };
 
-      await d1
-        .prepare(`
-          UPDATE automation_settings
-          SET is_enabled = ?, active_profile_id = ?, polling_interval_minutes = ?,
-              max_uploads_per_day = ?, default_visibility = ?, drive_folder_id = ?,
-              drive_folder_name = ?, updated_at = ?
-          WHERE id = 'default'
-        `)
-        .bind(
-          updated.is_enabled ? 1 : 0,
-          updated.active_account_id,
-          updated.polling_interval_minutes,
-          updated.max_uploads_per_day,
-          updated.default_visibility,
-          updated.drive_folder_id,
-          updated.drive_folder_name,
-          updated.updated_at
-        )
-        .run();
+      try {
+        await d1
+          .prepare(`
+            UPDATE automation_settings
+            SET is_enabled = ?, active_profile_id = ?, polling_interval_minutes = ?,
+                max_uploads_per_day = ?, default_visibility = ?, publishing_paused = ?,
+                drive_folder_id = ?, drive_folder_name = ?, updated_at = ?
+            WHERE id = 'default'
+          `)
+          .bind(
+            updated.is_enabled ? 1 : 0,
+            updated.active_account_id,
+            updated.polling_interval_minutes,
+            updated.max_uploads_per_day,
+            updated.default_visibility,
+            updated.publishing_paused ? 1 : 0,
+            updated.drive_folder_id,
+            updated.drive_folder_name,
+            updated.updated_at
+          )
+          .run();
+      } catch {
+        await d1
+          .prepare(`
+            UPDATE automation_settings
+            SET is_enabled = ?, active_profile_id = ?, polling_interval_minutes = ?,
+                max_uploads_per_day = ?, default_visibility = ?, drive_folder_id = ?,
+                drive_folder_name = ?, updated_at = ?
+            WHERE id = 'default'
+          `)
+          .bind(
+            updated.is_enabled ? 1 : 0,
+            updated.active_account_id,
+            updated.polling_interval_minutes,
+            updated.max_uploads_per_day,
+            updated.default_visibility,
+            updated.drive_folder_id,
+            updated.drive_folder_name,
+            updated.updated_at
+          )
+          .run();
+      }
 
       await this.logActivity('SETTINGS_UPDATED', 'Automation configuration updated');
       return updated;

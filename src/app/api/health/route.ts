@@ -29,6 +29,8 @@ export async function GET() {
     const isPassive =
       process.env.PASSIVE_STAGING_MODE === 'true' ||
       process.env.DISABLE_SCHEDULED_POLLING === 'true' ||
+      process.env.PUBLISHING_PAUSED === 'true' ||
+      Boolean(automation.publishing_paused) ||
       process.env.ENVIRONMENT === 'staging' ||
       process.env.POLLING_INTERVAL_MINUTES === '0';
 
@@ -62,6 +64,8 @@ export async function GET() {
         },
         automation: {
           enabled: isPassive ? false : automation.is_enabled,
+          publishingPaused: Boolean(automation.publishing_paused) || process.env.PUBLISHING_PAUSED === 'true',
+          defaultVisibility: automation.default_visibility,
           isRunning: isPassive ? false : automation.is_running,
           lastSuccessfulCheck: automation.last_successful_check,
           pollingIntervalMinutes: isPassive ? 0 : automation.polling_interval_minutes,

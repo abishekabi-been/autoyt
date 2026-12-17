@@ -41,13 +41,15 @@ export async function POST(
   }
 
   const safety = evaluatePassiveSafetyPolicy();
+  const automationCfg = await Repository.getAutomationSettings().catch(() => null);
   const isStagingRestricted =
     safety.automaticUploadsRestricted ||
+    Boolean(automationCfg?.publishing_paused) ||
     process.env.ENVIRONMENT === 'staging';
 
   if (isStagingRestricted && !body.controlledOneTimeUpload) {
     return NextResponse.json(
-      { success: false, error: 'Passive staging mode: job retries initiating external uploads are disabled in staging unless explicitly triggered as a controlled one-time upload.' },
+      { success: false, error: 'Publishing and job retries initiating external uploads are currently paused.' },
       { status: 403, headers: NO_STORE_HEADERS }
     );
   }
@@ -94,7 +96,7 @@ export async function POST(
           jobId: id,
           shortcode: existingJob.shortcode || null,
           mediaSource: redactMediaUrl(body.directVideoUrl),
-          visibility: effectiveVisibility || 'public',
+          visibility: effectiveVisibility || 'private',
         }
       );
     }

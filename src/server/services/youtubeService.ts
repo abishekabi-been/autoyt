@@ -364,7 +364,7 @@ export class YouTubeService {
           videoId: existingStatus.videoId,
           videoUrl: existingStatus.videoUrl || `https://youtube.com/shorts/${existingStatus.videoId}`,
           title,
-          privacyStatus: metadata.privacyStatus || 'public',
+          privacyStatus: metadata.privacyStatus || 'private',
           publishedAt: new Date().toISOString(),
           sessionUri,
         };

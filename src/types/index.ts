@@ -181,6 +181,7 @@ export interface AutomationSettings {
   lock_acquired_at: string | null;
   max_uploads_per_day: number;
   default_visibility: PublishingVisibility;
+  publishing_paused?: boolean;
   drive_folder_id: string;
   drive_folder_name: string;
   manual_publish_enabled?: boolean;

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminApi } from '@/lib/auth';
-import { NO_STORE_HEADERS, sanitizeErrorMessage } from '@/lib/security';
+import { NO_STORE_HEADERS, evaluatePassiveSafetyPolicy, sanitizeErrorMessage } from '@/lib/security';
+import { Repository } from '@/server/db/repository';
 import { NewReelMonitorService } from '@/server/services/newReelMonitorService';
 
 export const runtime = 'nodejs';
@@ -15,6 +16,15 @@ export async function POST(
 ) {
   const authError = requireAdminApi(req);
   if (authError) return authError;
+
+  const safety = evaluatePassiveSafetyPolicy();
+  const automation = await Repository.getAutomationSettings().catch(() => null);
+  if (safety.scheduledPollingDisabled || automation?.publishing_paused) {
+    return NextResponse.json(
+      { success: false, error: 'Automation and source polling are currently paused (PUBLISHING_PAUSED).' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
 
   try {
     const { id } = await params;

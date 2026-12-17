@@ -430,6 +430,29 @@ export class GlobalPublishingGateService {
     const slotEval = DriveShortsSchedulerService.evaluateSlotDue(nowMs, usage.publishedToday, effectiveSchedule);
     const controlledOverride = Boolean(options?.controlledPauseOverride);
 
+    // 0. Hard Publishing Kill-Switch (cannot be overridden while active)
+    if (automation.publishing_paused || process.env.PUBLISHING_PAUSED === 'true') {
+      return {
+        allowed: false,
+        code: 'PAUSED',
+        reason: `Global publishing kill-switch is active (PUBLISHING_PAUSED). All YouTube uploads and scheduled runs are halted.`,
+        timezone,
+        dateStr: usage.dateStr,
+        timeStr: usage.timeStr,
+        dailyLimit,
+        publishedToday: usage.publishedToday,
+        weeklyLimit,
+        publishedThisWeek: usage.publishedThisWeek,
+        minIntervalHours,
+        lastPublishedAt: usage.lastPublishedAt,
+        nextAllowedAt: null,
+        currentDueSlot: null,
+        nextSlotTime: slotEval.nextSlotTime,
+        schedule: effectiveSchedule,
+        automation,
+      };
+    }
+
     // 1. Global Pause Gate (bypassed ONLY for explicit operator controlled one-time upload)
     if (!effectiveSchedule.is_enabled && !controlledOverride) {
       return {

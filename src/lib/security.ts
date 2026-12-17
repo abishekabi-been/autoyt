@@ -31,6 +31,7 @@ export function isProductionRuntime(): boolean {
 
 export interface PassiveSafetyPolicyState {
   passiveMode: boolean;
+  publishingPaused: boolean;
   automaticUploadsDisabled: boolean;
   scheduledPollingDisabled: boolean;
   backfillDisabled: boolean;
@@ -39,31 +40,34 @@ export interface PassiveSafetyPolicyState {
 }
 
 /**
- * Evaluates passive Staging safety flags across scheduled ticks, queue processors,
- * backfill, bulk queue, and ordinary upload entry points.
+ * Evaluates passive Staging safety flags and global publishing pause kill-switch
+ * across scheduled ticks, queue processors, backfill, bulk queue, and ordinary upload entry points.
  */
 export function evaluatePassiveSafetyPolicy(): PassiveSafetyPolicyState {
   const passiveMode = process.env.PASSIVE_STAGING_MODE === 'true';
-  const automaticUploadsDisabled = process.env.DISABLE_AUTOMATIC_UPLOADS === 'true';
-  const scheduledPollingDisabled = process.env.DISABLE_SCHEDULED_POLLING === 'true';
-  const backfillDisabled = process.env.DISABLE_AUTOMATIC_BACKFILL === 'true';
-  const automaticUploadsRestricted = passiveMode || automaticUploadsDisabled;
+  const publishingPaused = process.env.PUBLISHING_PAUSED === 'true';
+  const automaticUploadsDisabled = process.env.DISABLE_AUTOMATIC_UPLOADS === 'true' || publishingPaused;
+  const scheduledPollingDisabled = process.env.DISABLE_SCHEDULED_POLLING === 'true' || publishingPaused;
+  const backfillDisabled = process.env.DISABLE_AUTOMATIC_BACKFILL === 'true' || publishingPaused;
+  const automaticUploadsRestricted = passiveMode || automaticUploadsDisabled || publishingPaused;
 
   const activeFlags: string[] = [];
+  if (publishingPaused) activeFlags.push('PUBLISHING_PAUSED=true');
   if (passiveMode) activeFlags.push('PASSIVE_STAGING_MODE=true');
-  if (automaticUploadsDisabled) activeFlags.push('DISABLE_AUTOMATIC_UPLOADS=true');
-  if (scheduledPollingDisabled) activeFlags.push('DISABLE_SCHEDULED_POLLING=true');
-  if (backfillDisabled) activeFlags.push('DISABLE_AUTOMATIC_BACKFILL=true');
+  if (process.env.DISABLE_AUTOMATIC_UPLOADS === 'true') activeFlags.push('DISABLE_AUTOMATIC_UPLOADS=true');
+  if (process.env.DISABLE_SCHEDULED_POLLING === 'true') activeFlags.push('DISABLE_SCHEDULED_POLLING=true');
+  if (process.env.DISABLE_AUTOMATIC_BACKFILL === 'true') activeFlags.push('DISABLE_AUTOMATIC_BACKFILL=true');
 
   return {
     passiveMode,
+    publishingPaused,
     automaticUploadsDisabled,
     scheduledPollingDisabled,
     backfillDisabled,
     automaticUploadsRestricted,
     reason:
       activeFlags.length > 0
-        ? `Passive/disabled safety locks active (${activeFlags.join(', ')}). Ordinary automatic uploads and scheduled runs are blocked.`
+        ? `Publishing/automation paused (${activeFlags.join(', ')}). All scheduled runs, scraping, and uploads are blocked.`
         : 'Active execution permitted.',
   };
 }
